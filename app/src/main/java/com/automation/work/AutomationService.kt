@@ -1810,9 +1810,9 @@ class AutomationService : AccessibilityService() {
     private fun beginMemoryMarker(tapped: NodeSignature, source: String) {
         if (!memoryActive || memoryMarkerLocked) return
         val before = memoryLastSnapshot ?: captureMemorySnapshot()
-        val expectedPackage = PlatformRegistry.packageFor(memoryPlatform)
-        if (before.packageName.isBlank() || before.packageName == packageName || before.packageName in browserPackages || before.packageName != expectedPackage) {
-            TaskStore.appendLog(this, "记忆标点未生成：当前不在目标 App 窗口（期望包名=$expectedPackage，实际包名=${before.packageName.ifBlank { "拿不到窗口" }}）；请切到 $memoryPlatform 后再点。")
+        val expectedPkg = PlatformRegistry.packageFor(memoryPlatform)
+        if (before.packageName.isBlank() || before.packageName == packageName || before.packageName in browserPackages || before.packageName != expectedPkg) {
+            TaskStore.appendLog(this, "记忆标点未生成：当前不在目标 App 窗口（期望包名=$expectedPkg，实际包名=${before.packageName.ifBlank { "拿不到窗口" }}）；请切到 $memoryPlatform 后再点。")
             return
         }
         val number = PointStore.nextMemoryMarkerNumber(this, memoryPlatform, memoryContext)
@@ -2848,13 +2848,13 @@ class AutomationService : AccessibilityService() {
         handler.postDelayed({
             if (!memoryReplayRunning) return@postDelayed
             val freshRoot = rootInActiveWindow
-            val freshInput = if (isTopic) {
+            val freshInput = (if (isTopic) {
                 freshRoot?.let { findSearchBox(it, memoryReplayPlatform) }
             } else if (step.role == PointStore.ROLE_CAPTION_INPUT) {
                 freshRoot?.let { findCaptionInput(it) }
             } else {
                 freshRoot?.let { findEditableCommentBox(it) }
-            } ?: input
+            }) ?: input
             val ok = if (isTopic) {
                 searchPlatform = memoryReplayPlatform
                 searchTopic = text
@@ -2863,7 +2863,7 @@ class AutomationService : AccessibilityService() {
                 fillCommentText(freshInput, text, text.take(12))
             }
             val after = captureMemorySnapshot()
-            val verified = ok && if (isTopic) after.editableText.contains(text) else inputMatchesComment(after.editableText, text)
+            val verified = ok && (if (isTopic) after.editableText.contains(text) else inputMatchesComment(after.editableText, text))
             TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 输入验证：键盘聚焦后输入验证=$verified 期望=${step.expectedTransition} after=${snapshotSummary(after)}")
             if (verified) {
                 if (memoryReplayContext == PointStore.CONTEXT_COMMENT) memoryReplayBaselineOutside = after.outsideProbeCount
