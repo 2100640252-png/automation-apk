@@ -390,6 +390,7 @@ class AutomationService : AccessibilityService() {
             stepRunnable?.let { handler.removeCallbacks(it) }
             publishRunnable?.let { handler.removeCallbacks(it) }
             instance?.cancelSyncRecognition()
+            instance?.cancelMemoryAndReplay()
             lastStatus = "任务已停止"
             TaskStore.appendLog(context, lastStatus)
             instance?.showMiniOverlay()
@@ -571,6 +572,35 @@ class AutomationService : AccessibilityService() {
     private var syncBefore: WindowSnapshot? = null
     private var syncTappedNode: NodeSignature? = null
     private var syncPollAttempts: Int = 0
+    private var memoryActive: Boolean = false
+    private var memoryPlatform: String = "抖音"
+    private var memoryContext: String = PointStore.CONTEXT_COMMENT
+    private var memoryPanelPlatform: String = "抖音"
+    private var memoryPanelContext: String = PointStore.CONTEXT_COMMENT
+    private var memoryPanelMessage: String = ""
+    private var memoryLastSnapshot: WindowSnapshot? = null
+    private var memoryPendingMarker: PendingMemoryMarker? = null
+    private var memoryMarkerLocked: Boolean = false
+    private var memoryPendingToken: Int = 0
+    private var memoryBaselineOutside: Int = 0
+    private var memoryBaselinePublishSuccess: Int = 0
+    private var memoryReplayRunning: Boolean = false
+    private var memoryReplaySteps: List<PointStore.MemoryStep> = emptyList()
+    private var memoryReplayIndex: Int = 0
+    private var memoryReplayPlatform: String = "抖音"
+    private var memoryReplayContext: String = PointStore.CONTEXT_COMMENT
+    private var memoryReplayComment: String = ""
+    private var memoryReplayTopic: String = ""
+    private var memoryReplayCaption: String = ""
+    private var memoryReplayLink: String = ""
+    private var memoryReplayBaselineOutside: Int = 0
+    private var memoryReplayBaselinePublishSuccess: Int = 0
+    private var memoryReplayAttempts: Int = 0
+    private var memoryReplayResultsVerified: Boolean = false
+    private var memoryReplayLinkRecorded: Boolean = false
+    private var memorySuccessUnlocked: Boolean = false
+    private var memorySuccessGateText: String = "成功门控：未解锁；只有发送成功/结果验证/发布成功后解锁下一链接或下一动作。"
+    private var markerRoot: View? = null
     private var lastEventClassName: String = ""
     private var searchRunnable: Runnable? = null
     private var researchMode: Boolean = false
@@ -620,6 +650,29 @@ class AutomationService : AccessibilityService() {
         val confidence: Int
     )
 
+    private data class PendingMemoryMarker(
+        val markerNumber: Int,
+        val platform: String,
+        val packageName: String,
+        val context: String,
+        val x: Float,
+        val y: Float,
+        val tappedNode: NodeSignature?,
+        val before: WindowSnapshot,
+        var after: WindowSnapshot? = null,
+        var inferredStep: PointStore.MemoryStep? = null,
+        var triggerResult: String = "PENDING",
+        var triggerReason: String = "记忆标点已显示，等待真实触发验证",
+        val createdAt: Long = System.currentTimeMillis()
+    )
+
+    private data class MemoryMarkerDraw(
+        val number: Int,
+        val x: Float,
+        val y: Float,
+        val state: String
+    )
+
     private data class ResearchTextEntry(
         val bounds: Rect,
         val text: String
@@ -645,6 +698,16 @@ class AutomationService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         lastEventClassName = event.className?.toString() ?: lastEventClassName
+        if (memoryActive) {
+            handleMemoryEvent(event)
+            return
+        }
+        if (memoryReplayRunning) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && interventionRoot == null && calibrationRoot == null) {
+                showMiniOverlay()
+            }
+            return
+        }
         if (syncActive) {
             handleSyncEvent(event)
             return
@@ -653,11 +716,14 @@ class AutomationService : AccessibilityService() {
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             event.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) return
-        if (interventionRoot == null && calibrationRoot == null) {
+        val overlayDetached = interventionRoot?.isAttachedToWindow == false
+        if ((interventionRoot == null || overlayDetached) && calibrationRoot == null) {
             when (overlayMode) {
                 "panel" -> showInterventionPanel(panelReason.ifBlank { "悬浮控制窗" }, pauseAutomation = pausedForHuman)
                 "mini" -> showMiniOverlay()
                 "manual" -> showManualBar()
+                "memory" -> showMemoryBar()
+                "memoryPanel" -> showMemoryPanel(memoryPanelPlatform, memoryPanelContext)
                 else -> {
                     if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !overlayReady) {
                         showMiniOverlay()
@@ -1118,13 +1184,100 @@ class AutomationService : AccessibilityService() {
     private fun findRoleNode(root: AccessibilityNodeInfo, role: String, platform: String = ""): AccessibilityNodeInfo? {
         return when (PointStore.kindToRole(role)) {
             PointStore.ROLE_COMMENT_ENTRY -> findCommentEntry(root) ?: findPlaceholderInput(root)
-            PointStore.ROLE_COMMENT_INPUT -> findEditableCommentBox(root)
+            PointStore.ROLE_COMMENT_INPUT, PointStore.ROLE_COMMENT_TEXT -> findEditableCommentBox(root) ?: findPlaceholderInput(root)
             PointStore.ROLE_SEND -> findSendButton(root, findEditableCommentBox(root))?.first
             PointStore.ROLE_SEARCH_BOX -> findSearchBox(root, platform) ?: findSearchEntry(root, platform)
             PointStore.ROLE_SEARCH_SUBMIT -> findSearchSubmit(root, findSearchBox(root, platform), platform)
             PointStore.ROLE_VIDEO_RESULT -> findVideoResultNode(root)
+            PointStore.ROLE_PUBLISH_ENTRY -> findPublishEntryNode(root)
+            PointStore.ROLE_MEDIA_SELECT -> findMediaSelectNode(root)
+            PointStore.ROLE_CAPTION_INPUT -> findCaptionInput(root)
+            PointStore.ROLE_PUBLISH_NEXT -> findPublishNextNode(root)
+            PointStore.ROLE_PUBLISH_SUBMIT -> findPublishSubmitNode(root)
             else -> null
         }
+    }
+
+    private fun findNodeByKeywords(root: AccessibilityNodeInfo, keywords: List<String>, preferLower: Boolean = false): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        val rootBounds = nodeBounds(root)
+        var best: AccessibilityNodeInfo? = null
+        var bestScore = Int.MIN_VALUE
+        while (queue.isNotEmpty()) {
+            val node = queue.removeFirst()
+            val text = nodeText(node)
+            if (keywords.any { text.contains(it, ignoreCase = true) }) {
+                val target = clickableAncestor(node) ?: node
+                val b = nodeBounds(target)
+                var score = 0
+                if (clickableAncestor(node) != null) score += 600
+                if (target.isEnabled) score += 100
+                if (preferLower && b.centerY() > rootBounds.height() * 0.45) score += 200
+                score += b.centerY() / 20
+                if (score > bestScore) {
+                    bestScore = score
+                    best = target
+                }
+            }
+            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
+        }
+        return best
+    }
+
+    private fun findPublishEntryNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        return findNodeByKeywords(root, listOf("发布作品", "发布视频", "投稿", "上传视频", "发视频", "发布", "Post", "Upload"), preferLower = true)
+    }
+
+    private fun findMediaSelectNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        return findNodeByKeywords(root, listOf("选择视频", "选择照片", "相册", "上传", "媒体", "照片", "视频", "Select", "Upload"), preferLower = false)
+    }
+
+    private fun findCaptionInput(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        val rootBounds = nodeBounds(root)
+        var best: AccessibilityNodeInfo? = null
+        var bestScore = Int.MIN_VALUE
+        while (queue.isNotEmpty()) {
+            val node = queue.removeFirst()
+            if (node.isEditable) {
+                val text = nodeText(node)
+                val b = nodeBounds(node)
+                var score = 0
+                if (listOf("标题", "文案", "描述", "作品描述", "添加标题", "说点什么", "caption", "title", "description").any { text.contains(it, ignoreCase = true) }) score += 800
+                if (node.isFocused) score += 300
+                if (b.width() > rootBounds.width() * 0.35) score += 150
+                score += b.centerY() / 10
+                if (score > bestScore) {
+                    bestScore = score
+                    best = node
+                }
+            }
+            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
+        }
+        return best ?: findEditableCommentBox(root)
+    }
+
+    private fun findPublishNextNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        return findNodeByKeywords(root, listOf("下一步", "Next", "继续"), preferLower = true)
+    }
+
+    private fun findPublishSubmitNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        return findNodeByKeywords(root, listOf("发布", "投稿", "发表", "Post", "Share"), preferLower = true)
+            ?: findPublishButton(root)
+    }
+
+    private fun publishSuccessCount(text: String): Int {
+        return listOf("发布成功", "已发布", "投稿成功", "发布完成", "发布成功状态").sumOf { countOccurrences(text, it) }
+    }
+
+    private fun focusedEditable(snapshot: WindowSnapshot): Boolean {
+        return snapshot.signatures.any { it.editable && it.focused } || snapshot.searchFocused
+    }
+
+    private fun publishPageVisible(text: String): Boolean {
+        return listOf("发布作品", "添加标题", "作品描述", "发布设置", "选择视频", "上传视频", "投稿", "发布").any { text.contains(it) }
     }
 
     private fun findVideoResultNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
@@ -1153,8 +1306,9 @@ class AutomationService : AccessibilityService() {
 
     private fun verifySemanticTransition(role: String, before: WindowSnapshot, after: WindowSnapshot, topic: String, probe: String): Boolean {
         return when (PointStore.kindToRole(role)) {
-            PointStore.ROLE_COMMENT_ENTRY -> after.hasCommentInput || (after.hasCommentPanel && !before.hasCommentPanel)
-            PointStore.ROLE_COMMENT_INPUT -> after.hasCommentInput && after.signature != before.signature
+            PointStore.ROLE_COMMENT_ENTRY -> after.hasCommentInput || (after.hasCommentPanel && !before.hasCommentPanel) || focusedEditable(after)
+            PointStore.ROLE_COMMENT_INPUT -> after.hasCommentInput && (focusedEditable(after) || after.signature != before.signature)
+            PointStore.ROLE_COMMENT_TEXT -> probe.isNotBlank() && after.editableText.contains(probe)
             PointStore.ROLE_SEND -> {
                 val inputCleared = probe.isBlank() || !after.editableText.contains(probe)
                 if (probe.isNotBlank()) inputCleared && after.outsideProbeCount > before.outsideProbeCount
@@ -1163,6 +1317,11 @@ class AutomationService : AccessibilityService() {
             PointStore.ROLE_SEARCH_BOX -> after.hasSearchEditable && (after.searchFocused || !before.hasSearchEditable || after.signature != before.signature)
             PointStore.ROLE_SEARCH_SUBMIT -> after.hasResults || (topic.isNotBlank() && after.allText.contains(topic) && after.signature != before.signature)
             PointStore.ROLE_VIDEO_RESULT -> after.signature != before.signature && (after.hasCommentPanel || after.allText.contains("评论") || !after.hasResults)
+            PointStore.ROLE_PUBLISH_ENTRY -> publishPageVisible(after.allText) && after.signature != before.signature
+            PointStore.ROLE_MEDIA_SELECT -> after.signature != before.signature && listOf("相册", "选择", "上传", "媒体", "照片", "视频").any { after.allText.contains(it) }
+            PointStore.ROLE_CAPTION_INPUT -> after.hasCommentInput && (focusedEditable(after) || after.signature != before.signature)
+            PointStore.ROLE_PUBLISH_NEXT -> after.signature != before.signature && publishPageVisible(after.allText)
+            PointStore.ROLE_PUBLISH_SUBMIT -> publishSuccessCount(after.allText) > publishSuccessCount(before.allText)
             else -> after.signature != before.signature
         }
     }
@@ -1528,6 +1687,1272 @@ class AutomationService : AccessibilityService() {
             overlayStatus = "同步识别候选添加失败：WindowManager.addView 失败：${e.javaClass.simpleName}: ${e.message}"
             TaskStore.appendLog(this, overlayStatus)
         }
+    }
+
+    fun cancelMemoryAndReplay() {
+        memoryActive = false
+        memoryReplayRunning = false
+        memoryPendingMarker = null
+        memoryMarkerLocked = false
+        removeMemoryMarkers()
+    }
+
+    private fun configuredMemoryText(context: String): String {
+        return when (PointStore.normalizeMemoryContext(context)) {
+            PointStore.CONTEXT_TOPIC_SEARCH -> TaskStore.loadResearchInputs(this).topic.ifBlank { TaskStore.loadSearchInputs(this).topic }
+            PointStore.CONTEXT_VIDEO_PUBLISH -> TaskStore.loadVideoInputs(this).caption
+            else -> TaskStore.loadCommentInputs(this).second
+        }
+    }
+
+    private fun memoryProbe(context: String): String {
+        val text = configuredMemoryText(context).trim().replace(Regex("\\s+"), " ")
+        return if (PointStore.normalizeMemoryContext(context) == PointStore.CONTEXT_COMMENT) text.take(12) else text
+    }
+
+    private fun captureMemorySnapshot(): WindowSnapshot {
+        val ctx = if (memoryReplayRunning) memoryReplayContext else memoryContext
+        val topic = if (ctx == PointStore.CONTEXT_TOPIC_SEARCH) configuredMemoryText(ctx) else searchTopic
+        return captureWindowSnapshot(topic, memoryProbe(ctx))
+    }
+
+    private fun platformFromForegroundOrSelected(selected: String): String {
+        val pkg = rootInActiveWindow?.packageName?.toString() ?: ""
+        val byPackage = PlatformRegistry.platforms.firstOrNull { it.packageName == pkg }?.label
+        return PlatformRegistry.canonicalLabel(byPackage ?: selected.ifBlank { platformForIntervention() })
+    }
+
+    private fun startMemoryInternal(platform: String, context: String) {
+        val info = platformInfoOrFail(platform) ?: return
+        memoryPlatform = info.label
+        memoryPanelPlatform = info.label
+        memoryContext = PointStore.normalizeMemoryContext(context)
+        memoryPanelContext = memoryContext
+        memoryPanelMessage = ""
+        memoryActive = true
+        memoryPendingMarker = null
+        memoryMarkerLocked = false
+        memorySuccessUnlocked = false
+        memorySuccessGateText = "成功门控：未解锁；只有发送成功/结果验证/发布成功后解锁下一链接或下一动作。"
+        memoryLastSnapshot = captureMemorySnapshot()
+        val foreground = memoryLastSnapshot?.packageName ?: ""
+        if (foreground.isNotBlank() && foreground != packageName && foreground !in browserPackages && foreground != info.packageName) {
+            memoryActive = false
+            memoryPanelMessage = searchFailureMessage(
+                category = "MEMORY_WRONG_FOREGROUND",
+                step = "开始记忆",
+                platform = info.label,
+                expectedPackage = info.packageName,
+                actualPackage = foreground,
+                cause = "当前前台不是所选平台，不能把其他 App 的点击记到 ${info.label}。",
+                nextStep = "请切到 ${info.label} 目标页面后，再从悬浮“记忆”开始。"
+            )
+            lastStatus = memoryPanelMessage
+            TaskStore.appendLog(this, memoryPanelMessage)
+            showMemoryPanel(info.label, memoryContext)
+            return
+        }
+        memoryBaselineOutside = memoryLastSnapshot?.outsideProbeCount ?: 0
+        memoryBaselinePublishSuccess = publishSuccessCount(memoryLastSnapshot?.allText ?: "")
+        lastStatus = "记忆已开始：${PointStore.contextDisplayName(memoryContext)} · ${info.label}（${info.packageName}）。在目标 App 里点位置会显示记忆标点，真实触发验证后命名，命名后继续下一个标点。"
+        TaskStore.appendLog(this, lastStatus)
+        showMemoryBar()
+    }
+
+    private fun stopMemoryInternal(showPanel: Boolean = true) {
+        memoryActive = false
+        memoryPendingMarker = null
+        memoryMarkerLocked = false
+        val count = PointStore.memoryCount(this, memoryPlatform, memoryContext)
+        lastStatus = "记忆已停止：${PointStore.contextDisplayName(memoryContext)} · $memoryPlatform 已保存 $count 个记忆标点。"
+        TaskStore.appendLog(this, lastStatus)
+        if (showPanel) showMemoryPanel(memoryPlatform, memoryContext) else showMiniOverlay()
+    }
+
+    private fun handleMemoryEvent(event: AccessibilityEvent) {
+        val eventPackage = event.packageName?.toString() ?: ""
+        if (eventPackage == packageName) return
+        if (memoryMarkerLocked) {
+            if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+                val number = memoryPendingMarker?.markerNumber ?: 0
+                TaskStore.appendLog(this, "记忆标点 #$number 未命名，捕获已锁定；命名后继续下一个标点，或丢弃当前标点。")
+            }
+            return
+        }
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                val source = event.source ?: return
+                beginMemoryMarker(nodeSignature(source), "点击")
+            }
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                val source = event.source ?: return
+                if (source.isEditable) beginMemoryMarker(nodeSignature(source), "聚焦")
+            }
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                val source = event.source ?: return
+                if (!source.isEditable) return
+                val after = captureMemorySnapshot()
+                val configured = configuredMemoryText(memoryContext)
+                val matches = if (configured.isNotBlank()) {
+                    inputMatchesComment(after.editableText, configured) || after.editableText.contains(configured)
+                } else {
+                    after.editableText.isNotBlank() && after.editableText != (memoryLastSnapshot?.editableText ?: "")
+                }
+                if (matches) beginMemoryMarker(nodeSignature(source), "输入")
+            }
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                memoryLastSnapshot = captureMemorySnapshot()
+                if (interventionRoot == null && calibrationRoot == null) showMemoryBar()
+            }
+        }
+    }
+
+    private fun beginMemoryMarker(tapped: NodeSignature, source: String) {
+        if (!memoryActive || memoryMarkerLocked) return
+        val before = memoryLastSnapshot ?: captureMemorySnapshot()
+        val expectedPackage = PlatformRegistry.packageFor(memoryPlatform)
+        if (before.packageName.isBlank() || before.packageName == packageName || before.packageName in browserPackages || before.packageName != expectedPackage) {
+            TaskStore.appendLog(this, "记忆标点未生成：当前不在目标 App 窗口（期望包名=$expectedPackage，实际包名=${before.packageName.ifBlank { "拿不到窗口" }}）；请切到 $memoryPlatform 后再点。")
+            return
+        }
+        val number = PointStore.nextMemoryMarkerNumber(this, memoryPlatform, memoryContext)
+        memoryPendingMarker = PendingMemoryMarker(
+            markerNumber = number,
+            platform = memoryPlatform,
+            packageName = before.packageName,
+            context = memoryContext,
+            x = tapped.x,
+            y = tapped.y,
+            tappedNode = tapped,
+            before = before
+        )
+        memoryMarkerLocked = true
+        showMemoryMarkers()
+        TaskStore.appendLog(this, "记忆标点 #$number 已显示：来源=$source 坐标 X ${(tapped.x * 100).toInt()}% · Y ${(tapped.y * 100).toInt()}% 节点=${tapped.summary()}；等待真实触发验证，命名后继续下一个标点。")
+        val token = ++memoryPendingToken
+        handler.postDelayed({ verifyPendingMemoryMarker(token) }, 900L)
+    }
+
+    private fun verifyPendingMemoryMarker(token: Int) {
+        val pending = memoryPendingMarker ?: return
+        if (token != memoryPendingToken || !memoryActive) return
+        val after = captureMemorySnapshot()
+        pending.after = after
+        val inferred = inferMemoryStep(pending.before, after, pending.tappedNode, pending.markerNumber)
+        val verification = memoryTriggerVerification(pending.before, after, inferred)
+        val step = inferred.copy(
+            triggerResult = if (verification.first) "TRIGGERED" else "NO_TRIGGER",
+            triggerReason = verification.second,
+            confidence = if (verification.first) inferred.confidence else minOf(inferred.confidence, 40),
+            confirmed = false,
+            updatedAt = System.currentTimeMillis()
+        )
+        pending.inferredStep = step
+        pending.triggerResult = step.triggerResult
+        pending.triggerReason = step.triggerReason
+        memoryLastSnapshot = after
+        showMemoryMarkers()
+        if (verification.first) {
+            TaskStore.appendLog(this, "记忆标点 #${pending.markerNumber} 真实触发已验证：${verification.second}；请命名/确认角色，命名后继续下一个标点。")
+        } else {
+            TaskStore.appendLog(this, "记忆标点 #${pending.markerNumber} 未触发：${verification.second}；未推进记忆序列，请丢弃标点或重新操作。")
+        }
+        showMemoryMarkerNamingPanel(pending)
+    }
+
+    private fun memoryTriggerVerification(before: WindowSnapshot, after: WindowSnapshot, step: PointStore.MemoryStep): Pair<Boolean, String> {
+        val signatureChanged = after.signature != before.signature
+        val stateChanged = before.packageName != after.packageName ||
+            before.hasCommentInput != after.hasCommentInput ||
+            before.hasCommentPanel != after.hasCommentPanel ||
+            before.hasSearchEditable != after.hasSearchEditable ||
+            before.searchFocused != after.searchFocused ||
+            before.hasResults != after.hasResults ||
+            before.hasSend != after.hasSend ||
+            before.editableText != after.editableText ||
+            before.outsideProbeCount != after.outsideProbeCount ||
+            focusedEditable(before) != focusedEditable(after) ||
+            publishSuccessCount(before.allText) != publishSuccessCount(after.allText)
+        if (!signatureChanged && !stateChanged) {
+            return false to "未触发：点击前后窗口签名和关键状态无变化"
+        }
+        val transitionOk = verifyMemoryTransition(step, before, after, configuredMemoryText(step.context))
+        if (step.role != PointStore.ROLE_CUSTOM && !transitionOk) {
+            return false to "未触发：窗口有变化，但未出现期望转换：${step.expectedTransition}"
+        }
+        return true to "真实触发已验证：窗口签名/关键状态发生变化，期望转换=${step.expectedTransition}"
+    }
+
+    private fun verifyMemoryTransition(step: PointStore.MemoryStep, before: WindowSnapshot, after: WindowSnapshot, configuredText: String): Boolean {
+        val probe = configuredText.trim().replace(Regex("\\s+"), " ").take(12)
+        return when (step.actionType) {
+            PointStore.ACTION_INPUT_TEXT -> if (configuredText.isBlank()) after.editableText.isNotBlank() && after.editableText != before.editableText else inputMatchesComment(after.editableText, configuredText)
+            PointStore.ACTION_INPUT_TOPIC -> if (configuredText.isBlank()) after.editableText.isNotBlank() && after.editableText != before.editableText else after.editableText.contains(configuredText)
+            PointStore.ACTION_INPUT_CAPTION -> if (configuredText.isBlank()) after.editableText.isNotBlank() && after.editableText != before.editableText else inputMatchesComment(after.editableText, configuredText)
+            PointStore.ACTION_VERIFY_RESULTS -> after.hasResults || (configuredText.isNotBlank() && after.allText.contains(configuredText) && !after.hasSearchEditable && after.signature != before.signature)
+            PointStore.ACTION_VERIFY_SEND_SUCCESS -> sendSuccessVerified(before.outsideProbeCount, after, configuredText)
+            PointStore.ACTION_VERIFY_PUBLISH_SUCCESS -> publishSuccessCount(after.allText) > publishSuccessCount(before.allText)
+            PointStore.ACTION_RECORD_LINK -> after.packageName == before.packageName && after.signature.isNotBlank()
+            else -> when (PointStore.kindToRole(step.role)) {
+                PointStore.ROLE_COMMENT_ENTRY -> after.hasCommentInput || (after.hasCommentPanel && !before.hasCommentPanel) || focusedEditable(after)
+                PointStore.ROLE_COMMENT_INPUT, PointStore.ROLE_CAPTION_INPUT -> after.hasCommentInput && (focusedEditable(after) || after.signature != before.signature)
+                PointStore.ROLE_COMMENT_TEXT -> if (configuredText.isBlank()) after.editableText.isNotBlank() else inputMatchesComment(after.editableText, configuredText)
+                PointStore.ROLE_SEND -> sendSuccessVerified(before.outsideProbeCount, after, configuredText)
+                PointStore.ROLE_SEARCH_BOX -> after.hasSearchEditable && (after.searchFocused || !before.hasSearchEditable || after.signature != before.signature)
+                PointStore.ROLE_SEARCH_SUBMIT -> after.hasResults || (configuredText.isNotBlank() && after.allText.contains(configuredText) && !after.hasSearchEditable && after.signature != before.signature)
+                PointStore.ROLE_VIDEO_RESULT -> after.signature != before.signature && after.packageName == before.packageName
+                PointStore.ROLE_PUBLISH_ENTRY -> publishPageVisible(after.allText) && after.signature != before.signature
+                PointStore.ROLE_MEDIA_SELECT -> after.signature != before.signature && listOf("相册", "选择", "上传", "媒体", "照片", "视频").any { after.allText.contains(it) }
+                PointStore.ROLE_PUBLISH_NEXT -> after.signature != before.signature && publishPageVisible(after.allText)
+                PointStore.ROLE_PUBLISH_SUBMIT -> publishSuccessCount(after.allText) > publishSuccessCount(before.allText)
+                else -> after.signature != before.signature || probe.isNotBlank() && after.allText.contains(probe)
+            }
+        }
+    }
+
+    private fun sendSuccessVerified(baselineOutside: Int, after: WindowSnapshot, commentText: String): Boolean {
+        val probe = commentText.trim().replace(Regex("\\s+"), " ").take(12)
+        if (probe.isBlank()) return false
+        val inputContains = after.editableText.contains(probe) || inputMatchesComment(after.editableText, commentText)
+        val explicitSuccess = listOf("发送成功", "评论成功", "已发送").any { after.allText.contains(it) }
+        return !inputContains && (after.outsideProbeCount > baselineOutside || explicitSuccess)
+    }
+
+    private fun memorySignatureFor(role: String, before: WindowSnapshot, after: WindowSnapshot, tapped: NodeSignature?): NodeSignature? {
+        if (tapped != null) return tapped
+        val all = before.signatures + after.signatures
+        return when (role) {
+            PointStore.ROLE_COMMENT_ENTRY -> all.firstOrNull { it.text.contains("评论") || it.description.contains("评论") }
+            PointStore.ROLE_COMMENT_INPUT, PointStore.ROLE_COMMENT_TEXT, PointStore.ROLE_CAPTION_INPUT -> after.signatures.firstOrNull { it.editable } ?: before.signatures.firstOrNull { it.editable }
+            PointStore.ROLE_SEND -> before.signatures.firstOrNull { it.text.contains("发送") || it.description.contains("发送") || it.text.contains("发布") }
+            PointStore.ROLE_SEARCH_BOX -> after.signatures.firstOrNull { it.editable && (it.text.contains("搜索") || it.description.contains("搜索") || it.focused) } ?: before.signatures.firstOrNull { it.text.contains("搜索") || it.description.contains("搜索") }
+            PointStore.ROLE_SEARCH_SUBMIT -> before.signatures.firstOrNull { it.text.contains("搜索") || it.description.contains("搜索") }
+            PointStore.ROLE_VIDEO_RESULT -> before.signatures.firstOrNull { it.clickable && it.text.length >= 4 }
+            PointStore.ROLE_PUBLISH_ENTRY -> all.firstOrNull { it.text.contains("发布") || it.text.contains("投稿") || it.text.contains("上传") }
+            PointStore.ROLE_MEDIA_SELECT -> all.firstOrNull { it.text.contains("相册") || it.text.contains("选择") || it.text.contains("上传") || it.text.contains("视频") }
+            PointStore.ROLE_PUBLISH_NEXT -> before.signatures.firstOrNull { it.text.contains("下一步") || it.description.contains("下一步") }
+            PointStore.ROLE_PUBLISH_SUBMIT -> before.signatures.firstOrNull { it.text.contains("发布") || it.text.contains("投稿") || it.text.contains("Post") }
+            else -> before.signatures.firstOrNull { it.clickable } ?: after.signatures.firstOrNull { it.clickable }
+        }
+    }
+
+    private fun inferMemoryStep(before: WindowSnapshot, after: WindowSnapshot, tapped: NodeSignature?, markerNumber: Int): PointStore.MemoryStep {
+        val ctx = memoryContext
+        val configured = configuredMemoryText(ctx)
+        val tappedText = listOf(tapped?.text ?: "", tapped?.description ?: "").joinToString(" ")
+        var role = PointStore.ROLE_CUSTOM
+        var actionType = PointStore.ACTION_TAP
+        var trigger = "窗口签名发生变化，但角色证据不足，请手动选择"
+        var confidence = 40
+        when (ctx) {
+            PointStore.CONTEXT_TOPIC_SEARCH -> {
+                when {
+                    after.hasResults && !before.hasResults -> {
+                        role = PointStore.ROLE_SEARCH_SUBMIT
+                        trigger = "点击后结果页/结果卡片已验证"
+                        confidence = 90
+                    }
+                    configured.isNotBlank() && after.editableText.contains(configured) && !before.editableText.contains(configured) -> {
+                        role = PointStore.ROLE_SEARCH_BOX
+                        actionType = PointStore.ACTION_INPUT_TOPIC
+                        trigger = "搜索输入框文字等于配置话题，键盘已打开"
+                        confidence = 92
+                    }
+                    after.hasSearchEditable && (!before.hasSearchEditable || after.searchFocused) -> {
+                        role = PointStore.ROLE_SEARCH_BOX
+                        actionType = if (tapped?.editable == true) PointStore.ACTION_FOCUS_INPUT else PointStore.ACTION_TAP
+                        trigger = "点击后搜索输入框出现或获得焦点，键盘打开"
+                        confidence = 88
+                    }
+                    before.hasResults && after.signature != before.signature && after.packageName == before.packageName -> {
+                        role = PointStore.ROLE_VIDEO_RESULT
+                        actionType = PointStore.ACTION_OPEN_VIDEO
+                        trigger = "点击后打开结果视频/图文"
+                        confidence = 76
+                    }
+                    tappedText.contains("搜索") || tappedText.contains("Search", ignoreCase = true) -> {
+                        role = if (after.hasResults) PointStore.ROLE_SEARCH_SUBMIT else PointStore.ROLE_SEARCH_BOX
+                        trigger = "被点控件文字包含搜索"
+                        confidence = 74
+                    }
+                }
+            }
+            PointStore.CONTEXT_VIDEO_PUBLISH -> {
+                when {
+                    publishSuccessCount(after.allText) > publishSuccessCount(before.allText) -> {
+                        role = PointStore.ROLE_PUBLISH_SUBMIT
+                        trigger = "点击后发布成功状态新出现"
+                        confidence = 95
+                    }
+                    configured.isNotBlank() && inputMatchesComment(after.editableText, configured) && !inputMatchesComment(before.editableText, configured) -> {
+                        role = PointStore.ROLE_CAPTION_INPUT
+                        actionType = PointStore.ACTION_INPUT_CAPTION
+                        trigger = "文案/标题输入框文字等于配置文案，键盘已打开"
+                        confidence = 92
+                    }
+                    focusedEditable(after) && !focusedEditable(before) -> {
+                        role = PointStore.ROLE_CAPTION_INPUT
+                        actionType = PointStore.ACTION_FOCUS_INPUT
+                        trigger = "点击后文案/标题输入框获得焦点，键盘打开"
+                        confidence = 84
+                    }
+                    publishPageVisible(after.allText) && !publishPageVisible(before.allText) -> {
+                        role = PointStore.ROLE_PUBLISH_ENTRY
+                        trigger = "点击后发布/上传页面出现"
+                        confidence = 86
+                    }
+                    tappedText.contains("下一步") || tappedText.contains("Next", ignoreCase = true) -> {
+                        role = PointStore.ROLE_PUBLISH_NEXT
+                        trigger = "被点控件文字包含下一步"
+                        confidence = 80
+                    }
+                    listOf("相册", "选择", "上传", "媒体", "照片", "视频").any { tappedText.contains(it) } -> {
+                        role = PointStore.ROLE_MEDIA_SELECT
+                        trigger = "被点控件文字包含媒体选择/上传"
+                        confidence = 76
+                    }
+                    tappedText.contains("发布") || tappedText.contains("投稿") || tappedText.contains("Post", ignoreCase = true) -> {
+                        role = PointStore.ROLE_PUBLISH_SUBMIT
+                        trigger = "被点控件文字包含发布/投稿"
+                        confidence = 74
+                    }
+                }
+            }
+            else -> {
+                when {
+                    sendSuccessVerified(before.outsideProbeCount, after, configured) -> {
+                        role = PointStore.ROLE_SEND
+                        trigger = "发送成功已识别：输入框外同文案评论数量增加"
+                        confidence = 95
+                    }
+                    configured.isNotBlank() && inputMatchesComment(after.editableText, configured) && !inputMatchesComment(before.editableText, configured) -> {
+                        role = PointStore.ROLE_COMMENT_TEXT
+                        actionType = PointStore.ACTION_INPUT_TEXT
+                        trigger = "评论输入框文字等于配置评论，键盘已打开"
+                        confidence = 92
+                    }
+                    after.hasCommentInput && !before.hasCommentInput -> {
+                        role = PointStore.ROLE_COMMENT_ENTRY
+                        trigger = "点击后评论输入框/评论面板出现，键盘打开"
+                        confidence = 88
+                    }
+                    focusedEditable(after) && !focusedEditable(before) -> {
+                        role = PointStore.ROLE_COMMENT_INPUT
+                        actionType = PointStore.ACTION_FOCUS_INPUT
+                        trigger = "点击后评论输入框获得焦点，键盘打开"
+                        confidence = 86
+                    }
+                    tappedText.contains("发送") || tappedText.contains("发布") || tappedText.contains("Send", ignoreCase = true) -> {
+                        role = PointStore.ROLE_SEND
+                        trigger = "被点控件文字包含发送/发布"
+                        confidence = 74
+                    }
+                    tappedText.contains("评论") || tappedText.contains("comment", ignoreCase = true) -> {
+                        role = PointStore.ROLE_COMMENT_ENTRY
+                        trigger = "被点控件文字包含评论"
+                        confidence = 76
+                    }
+                    after.signature != before.signature && after.packageName == before.packageName -> {
+                        role = PointStore.ROLE_VIDEO_RESULT
+                        actionType = PointStore.ACTION_OPEN_VIDEO
+                        trigger = "点击后打开平台视频页或窗口变化"
+                        confidence = 65
+                    }
+                }
+            }
+        }
+        val sig = memorySignatureFor(role, before, after, tapped)
+        return PointStore.MemoryStep(
+            platform = memoryPlatform,
+            packageName = after.packageName.ifBlank { before.packageName },
+            context = ctx,
+            markerNumber = markerNumber,
+            actionType = actionType,
+            role = role,
+            label = PointStore.roleDisplayName(role),
+            x = sig?.x ?: tapped?.x ?: 0.5f,
+            y = sig?.y ?: tapped?.y ?: 0.5f,
+            nodeSignature = sig?.summary() ?: "记忆标点：无节点签名",
+            beforeSignature = snapshotSummary(before),
+            afterSignature = snapshotSummary(after),
+            trigger = trigger,
+            triggerResult = "PENDING",
+            triggerReason = "等待真实触发验证",
+            expectedTransition = PointStore.expectedTransitionForMemory(actionType, role),
+            confidence = confidence,
+            confirmed = false,
+            createdAt = System.currentTimeMillis(),
+            updatedAt = System.currentTimeMillis()
+        )
+    }
+
+    private fun rolesForMemoryContext(context: String): List<String> {
+        return when (PointStore.normalizeMemoryContext(context)) {
+            PointStore.CONTEXT_TOPIC_SEARCH -> listOf(PointStore.ROLE_SEARCH_BOX, PointStore.ROLE_SEARCH_SUBMIT, PointStore.ROLE_VIDEO_RESULT, PointStore.ROLE_CUSTOM)
+            PointStore.CONTEXT_VIDEO_PUBLISH -> listOf(PointStore.ROLE_PUBLISH_ENTRY, PointStore.ROLE_MEDIA_SELECT, PointStore.ROLE_CAPTION_INPUT, PointStore.ROLE_PUBLISH_NEXT, PointStore.ROLE_PUBLISH_SUBMIT, PointStore.ROLE_CUSTOM)
+            else -> listOf(PointStore.ROLE_COMMENT_ENTRY, PointStore.ROLE_COMMENT_INPUT, PointStore.ROLE_COMMENT_TEXT, PointStore.ROLE_SEND, PointStore.ROLE_VIDEO_RESULT, PointStore.ROLE_CUSTOM)
+        }
+    }
+
+    private fun confirmPendingMemoryMarker(role: String, label: String) {
+        val pending = memoryPendingMarker ?: return
+        val step = pending.inferredStep ?: return
+        if (pending.triggerResult != "TRIGGERED") {
+            Toast.makeText(this, "未触发的标点不能命名保存，请丢弃标点或重新操作", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val normalized = step.copy(
+            role = PointStore.kindToRole(role),
+            label = label.ifBlank { PointStore.roleDisplayName(role) },
+            confirmed = true,
+            triggerResult = "TRIGGERED",
+            triggerReason = "真实触发已验证",
+            expectedTransition = PointStore.expectedTransitionForMemory(step.actionType, role),
+            confidence = maxOf(step.confidence, 70),
+            updatedAt = System.currentTimeMillis()
+        )
+        val saved = PointStore.appendMemoryStep(this, normalized)
+        if (saved == null) {
+            Toast.makeText(this, "记忆标点保存失败", Toast.LENGTH_SHORT).show()
+            return
+        }
+        memoryPendingMarker = null
+        memoryMarkerLocked = false
+        memoryLastSnapshot = captureMemorySnapshot()
+        memoryBaselineOutside = memoryLastSnapshot?.outsideProbeCount ?: memoryBaselineOutside
+        memoryBaselinePublishSuccess = publishSuccessCount(memoryLastSnapshot?.allText ?: "")
+        TaskStore.appendLog(this, "记忆标点 #${saved.markerNumber} 已命名保存：${PointStore.describeMemoryStep(saved)}；命名后继续下一个标点。")
+        Toast.makeText(this, "记忆标点 #${saved.markerNumber} 已保存", Toast.LENGTH_SHORT).show()
+        showMemoryBar()
+    }
+
+    private fun discardPendingMemoryMarker() {
+        val number = memoryPendingMarker?.markerNumber ?: 0
+        memoryPendingMarker = null
+        memoryMarkerLocked = false
+        memoryLastSnapshot = captureMemorySnapshot()
+        TaskStore.appendLog(this, "记忆标点 #$number 已丢弃；未推进记忆序列，可以重新点目标位置。")
+        showMemoryBar()
+    }
+
+    private fun recordMemoryCurrentLink() {
+        if (memoryContext != PointStore.CONTEXT_TOPIC_SEARCH) {
+            Toast.makeText(this, "记录链接只用于话题搜索记忆", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (memoryMarkerLocked) {
+            Toast.makeText(this, "当前标点未命名，命名后继续下一个标点", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val inputs = TaskStore.loadResearchInputs(this).copy(platform = memoryPlatform)
+        val root = rootInActiveWindow
+        val combined = root?.let { treeText(it) } ?: ""
+        val link = LinkResolver.extractResearchLink(memoryPlatform, combined)
+        recordCurrentResearchLinkInternal(inputs)
+        if (link.isNullOrBlank()) {
+            TaskStore.appendLog(this, "记忆记录链接未推进：SEARCH_LINK_NOT_EXPOSED，当前页没有暴露 URL/ID，已保存待补链接。")
+            showMemoryBar()
+            return
+        }
+        val before = memoryLastSnapshot ?: captureMemorySnapshot()
+        val after = captureMemorySnapshot()
+        val step = PointStore.MemoryStep(
+            platform = memoryPlatform,
+            packageName = after.packageName,
+            context = memoryContext,
+            markerNumber = PointStore.nextMemoryMarkerNumber(this, memoryPlatform, memoryContext),
+            actionType = PointStore.ACTION_RECORD_LINK,
+            role = PointStore.ROLE_VIDEO_RESULT,
+            label = "记录当前链接",
+            x = 0.5f,
+            y = 0.5f,
+            nodeSignature = "记录当前链接：$link",
+            beforeSignature = snapshotSummary(before),
+            afterSignature = snapshotSummary(after),
+            trigger = "当前页已暴露 URL/ID，链接已识别",
+            triggerResult = "TRIGGERED",
+            triggerReason = "真实触发已验证：链接已识别",
+            expectedTransition = PointStore.expectedTransitionForMemory(PointStore.ACTION_RECORD_LINK, PointStore.ROLE_VIDEO_RESULT),
+            confidence = 90,
+            confirmed = true
+        )
+        PointStore.appendMemoryStep(this, step)
+        memoryLastSnapshot = after
+        showMemoryBar()
+    }
+
+    private inner class MemoryMarkerView(context: Context, private val markers: List<MemoryMarkerDraw>) : View(context) {
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 6f
+            color = Color.WHITE
+        }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 44f
+            isFakeBoldText = true
+            textAlign = Paint.Align.CENTER
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val dm = resources.displayMetrics
+            markers.forEach { marker ->
+                val x = marker.x.coerceIn(0f, 1f) * dm.widthPixels
+                val y = marker.y.coerceIn(0f, 1f) * dm.heightPixels
+                fillPaint.color = when (marker.state) {
+                    "NO_TRIGGER" -> Color.rgb(220, 38, 38)
+                    "TRIGGERED" -> Color.rgb(22, 163, 74)
+                    "PENDING" -> Color.rgb(234, 179, 8)
+                    else -> Color.rgb(37, 99, 235)
+                }
+                canvas.drawCircle(x, y, 58f, fillPaint)
+                canvas.drawCircle(x, y, 58f, strokePaint)
+                canvas.drawLine(x - 78f, y, x + 78f, y, strokePaint)
+                canvas.drawLine(x, y - 78f, x, y + 78f, strokePaint)
+                canvas.drawText(marker.number.toString(), x, y + 16f, textPaint)
+            }
+        }
+    }
+
+    private fun showMemoryMarkers() {
+        removeMemoryMarkers()
+        val platform = if (memoryReplayRunning) memoryReplayPlatform else memoryPlatform
+        val ctx = if (memoryReplayRunning) memoryReplayContext else memoryContext
+        val markers = mutableListOf<MemoryMarkerDraw>()
+        PointStore.loadMemorySteps(this, platform, ctx)
+            .filter { it.markerNumber > 0 }
+            .forEach { markers.add(MemoryMarkerDraw(it.markerNumber, it.x, it.y, if (it.confirmed) "CONFIRMED" else it.triggerResult)) }
+        memoryPendingMarker?.let { markers.add(MemoryMarkerDraw(it.markerNumber, it.x, it.y, it.triggerResult)) }
+        if (markers.isEmpty()) return
+        val wm = getSystemService(WindowManager::class.java) ?: return
+        val view = MemoryMarkerView(this, markers)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        try {
+            wm.addView(view, params)
+            markerRoot = view
+            TaskStore.appendLog(this, "记忆标点已显示：共 ${markers.size} 个标点，标点层不可触摸，不拦截目标 App 点击。")
+        } catch (e: Exception) {
+            TaskStore.appendLog(this, "记忆标点显示失败：WindowManager.addView 失败：${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun removeMemoryMarkers() {
+        val root = markerRoot ?: return
+        markerRoot = null
+        try {
+            getSystemService(WindowManager::class.java)?.removeView(root)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showMemoryBar() {
+        removeIntervention()
+        val wm = getSystemService(WindowManager::class.java) ?: return
+        val count = PointStore.memoryCount(this, memoryPlatform, memoryContext)
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(238, 15, 23, 42))
+            setPadding(16, 10, 16, 10)
+        }
+        val label = TextView(this).apply {
+            text = if (memoryMarkerLocked) {
+                "记忆标点 #${memoryPendingMarker?.markerNumber ?: 0} 待命名，命名后继续下一个标点"
+            } else {
+                "记忆中：${PointStore.contextDisplayName(memoryContext)} · $memoryPlatform · 已记 $count 步；点目标位置生成标点"
+            }
+            setTextColor(Color.WHITE)
+            textSize = 13f
+        }
+        bar.addView(label)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(Button(this).apply {
+            text = "停止记忆"
+            setOnClickListener { stopMemoryInternal(true) }
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(Button(this).apply {
+            text = "查看记忆"
+            setOnClickListener { showMemoryPanel(memoryPlatform, memoryContext) }
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (memoryContext == PointStore.CONTEXT_TOPIC_SEARCH) {
+            row.addView(Button(this).apply {
+                text = "记录链接"
+                setOnClickListener { recordMemoryCurrentLink() }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        row.addView(Button(this).apply {
+            text = "最小化"
+            setOnClickListener { showMiniOverlay() }
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(row)
+        try {
+            wm.addView(bar, interventionParams(Gravity.TOP, focusable = false))
+            interventionRoot = bar
+            overlayMode = "memory"
+            overlayReady = true
+            overlayStatus = "记忆小控制条已显示：目标 App 内可直接打开记忆，记忆标点层不可触摸"
+            TaskStore.appendLog(this, overlayStatus)
+            showMemoryMarkers()
+        } catch (e: Exception) {
+            overlayReady = false
+            overlayStatus = "记忆小控制条添加失败：WindowManager.addView 失败：${e.javaClass.simpleName}: ${e.message}"
+            TaskStore.appendLog(this, overlayStatus)
+        }
+    }
+
+    private fun showMemoryMarkerNamingPanel(pending: PendingMemoryMarker) {
+        removeIntervention()
+        val wm = getSystemService(WindowManager::class.java) ?: return
+        val step = pending.inferredStep
+        var selectedRole = step?.role ?: PointStore.ROLE_CUSTOM
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(242, 15, 23, 42))
+            setPadding(24, 18, 24, 18)
+        }
+        fun addText(text: String, size: Float = 13f, color: Int = Color.rgb(203, 213, 225), bold: Boolean = false) {
+            panel.addView(TextView(this).apply {
+                this.text = text
+                setTextColor(color)
+                textSize = size
+                if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+        }
+        addText("记忆标点 #${pending.markerNumber}", 17f, Color.WHITE, true)
+        if (pending.triggerResult == "TRIGGERED" && step != null) {
+            addText("真实触发已验证：${pending.triggerReason}")
+            addText("候选角色：${PointStore.roleDisplayName(selectedRole)} · 置信度 ${step.confidence}%\n触发：${step.trigger}\n坐标：X ${(step.x * 100).toInt()}% · Y ${(step.y * 100).toInt()}%\n节点：${step.nodeSignature}\n期望转换：${step.expectedTransition}")
+            val labelInput = EditText(this).apply {
+                setText(step.label)
+                hint = "给这个标点命名，例如：评论点"
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.GRAY)
+            }
+            panel.addView(labelInput)
+            rolesForMemoryContext(pending.context).chunked(3).forEach { chunk ->
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                chunk.forEach { role ->
+                    row.addView(Button(this).apply {
+                        text = PointStore.roleDisplayName(role)
+                        setOnClickListener {
+                            selectedRole = role
+                            if (labelInput.text?.toString().isNullOrBlank() || labelInput.text.toString() == step.label) {
+                                labelInput.setText(PointStore.roleDisplayName(role))
+                            }
+                        }
+                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                }
+                panel.addView(row)
+            }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(Button(this).apply {
+                text = "命名后继续下一个标点"
+                setOnClickListener { confirmPendingMemoryMarker(selectedRole, labelInput.text?.toString()?.trim().orEmpty()) }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(Button(this).apply {
+                text = "丢弃标点"
+                setOnClickListener { discardPendingMemoryMarker() }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            panel.addView(row)
+        } else {
+            addText("未触发：${pending.triggerReason}", 14f, Color.rgb(254, 202, 202))
+            addText("这个标点没有推进记忆序列。请丢弃标点后重新点目标位置，或重新检测当前窗口。")
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(Button(this).apply {
+                text = "重新检测"
+                setOnClickListener { verifyPendingMemoryMarker(memoryPendingToken) }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(Button(this).apply {
+                text = "丢弃标点"
+                setOnClickListener { discardPendingMemoryMarker() }
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            panel.addView(row)
+        }
+        val scroll = ScrollView(this).apply { addView(panel) }
+        try {
+            wm.addView(scroll, interventionParams(Gravity.BOTTOM, focusable = true))
+            interventionRoot = scroll
+            overlayMode = "memoryPanel"
+            overlayReady = true
+            overlayStatus = "记忆标点命名窗已显示：命名后继续下一个标点"
+            TaskStore.appendLog(this, overlayStatus)
+            showMemoryMarkers()
+        } catch (e: Exception) {
+            overlayReady = false
+            overlayStatus = "记忆标点命名窗添加失败：WindowManager.addView 失败：${e.javaClass.simpleName}: ${e.message}"
+            TaskStore.appendLog(this, overlayStatus)
+        }
+    }
+
+    private fun showMemoryConfirmPanel(step: PointStore.MemoryStep) {
+        removeIntervention()
+        val wm = getSystemService(WindowManager::class.java) ?: return
+        var selectedRole = step.role
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(242, 15, 23, 42))
+            setPadding(24, 18, 24, 18)
+        }
+        panel.addView(TextView(this).apply {
+            text = "确认/命名步骤"
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        panel.addView(TextView(this).apply {
+            text = PointStore.describeMemoryStep(step) + "\n节点：${step.nodeSignature}"
+            setTextColor(Color.rgb(203, 213, 225))
+            textSize = 13f
+        })
+        val labelInput = EditText(this).apply {
+            setText(step.label)
+            hint = "给这个标点命名"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+        }
+        panel.addView(labelInput)
+        rolesForMemoryContext(step.context).chunked(3).forEach { chunk ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            chunk.forEach { role ->
+                row.addView(Button(this).apply {
+                    text = PointStore.roleDisplayName(role)
+                    setOnClickListener {
+                        selectedRole = role
+                        labelInput.setText(PointStore.roleDisplayName(role))
+                    }
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            panel.addView(row)
+        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(Button(this).apply {
+            text = "确认保存"
+            setOnClickListener {
+                val updated = step.copy(
+                    role = selectedRole,
+                    label = labelInput.text?.toString()?.trim().orEmpty().ifBlank { PointStore.roleDisplayName(selectedRole) },
+                    confirmed = true,
+                    expectedTransition = PointStore.expectedTransitionForMemory(step.actionType, selectedRole),
+                    confidence = maxOf(step.confidence, 70)
+                )
+                val ok = PointStore.updateMemoryStep(this@AutomationService, updated)
+                Toast.makeText(this@AutomationService, if (ok) "记忆标点已确认" else "保存失败", Toast.LENGTH_SHORT).show()
+                showMemoryPanel(step.platform, step.context)
+            }
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(Button(this).apply {
+            text = "取消"
+            setOnClickListener { showMemoryPanel(step.platform, step.context) }
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        panel.addView(row)
+        val scroll = ScrollView(this).apply { addView(panel) }
+        try {
+            wm.addView(scroll, interventionParams(Gravity.BOTTOM, focusable = true))
+            interventionRoot = scroll
+            overlayMode = "memoryPanel"
+            overlayReady = true
+            showMemoryMarkers()
+        } catch (e: Exception) {
+            overlayReady = false
+            overlayStatus = "记忆确认窗添加失败：WindowManager.addView 失败：${e.javaClass.simpleName}: ${e.message}"
+            TaskStore.appendLog(this, overlayStatus)
+        }
+    }
+
+    private fun showMemoryPanel(platform: String, context: String) {
+        removeIntervention()
+        val wm = getSystemService(WindowManager::class.java) ?: return
+        memoryPanelPlatform = PlatformRegistry.canonicalLabel(platform.ifBlank { platformFromForegroundOrSelected(memoryPlatform) })
+        memoryPanelContext = PointStore.normalizeMemoryContext(context)
+        val info = PlatformRegistry.find(memoryPanelPlatform)
+        val steps = PointStore.loadMemorySteps(this, memoryPanelPlatform, memoryPanelContext)
+        val currentLink = TaskStore.loadCommentInputs(this).first.firstOrNull().orEmpty()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(242, 15, 23, 42))
+            setPadding(24, 18, 24, 18)
+        }
+        fun addText(text: String, size: Float = 13f, color: Int = Color.rgb(203, 213, 225), bold: Boolean = false) {
+            panel.addView(TextView(this).apply {
+                this.text = text
+                setTextColor(color)
+                textSize = size
+                if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+        }
+        fun row(vararg buttons: Button): LinearLayout {
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                buttons.forEach { addView(it, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)) }
+            }
+        }
+        fun btn(text: String, action: () -> Unit): Button {
+            return Button(this).apply {
+                this.text = text
+                setOnClickListener { action() }
+            }
+        }
+        addText("记忆", 18f, Color.WHITE, true)
+        addText("当前平台：$memoryPanelPlatform（${info?.packageName ?: "未内置"}）\n记忆上下文：${PointStore.contextDisplayName(memoryPanelContext)}（$memoryPanelContext）\n已学步骤：${steps.size} 个记忆标点\n悬浮状态：$overlayStatus\n$memorySuccessGateText")
+        if (memoryPanelMessage.isNotBlank()) addText(memoryPanelMessage, 13f, Color.rgb(255, 220, 160))
+        addText("当前链接：${currentLink.ifBlank { "未填写；可在目标 App 当前页按记忆执行当前项" }}\n配置内容：${configuredMemoryText(memoryPanelContext).ifBlank { "未填写" }}")
+        panel.addView(row(
+            btn("平台：$memoryPanelPlatform") {
+                val platforms = PlatformRegistry.labels
+                val current = PlatformRegistry.canonicalLabel(memoryPanelPlatform)
+                memoryPanelPlatform = platforms[(platforms.indexOf(current).coerceAtLeast(0) + 1) % platforms.size]
+                showMemoryPanel(memoryPanelPlatform, memoryPanelContext)
+            },
+            btn("评论记忆") { showMemoryPanel(memoryPanelPlatform, PointStore.CONTEXT_COMMENT) },
+            btn("话题记忆") { showMemoryPanel(memoryPanelPlatform, PointStore.CONTEXT_TOPIC_SEARCH) },
+            btn("发布记忆") { showMemoryPanel(memoryPanelPlatform, PointStore.CONTEXT_VIDEO_PUBLISH) }
+        ))
+        panel.addView(row(
+            btn("开始记忆") { startMemoryInternal(memoryPanelPlatform, memoryPanelContext) },
+            btn("停止记忆") { stopMemoryInternal(true) },
+            btn("查看记忆") { showMemoryPanel(memoryPanelPlatform, memoryPanelContext) },
+            btn("清除记忆") {
+                PointStore.clearMemory(this, memoryPanelPlatform, memoryPanelContext)
+                memoryPendingMarker = null
+                memoryMarkerLocked = false
+                memoryPanelMessage = "记忆已清除：$memoryPanelPlatform · ${PointStore.contextDisplayName(memoryPanelContext)}"
+                showMemoryPanel(memoryPanelPlatform, memoryPanelContext)
+            }
+        ))
+        panel.addView(row(
+            btn("按记忆执行当前链接/当前项") { startMemoryReplayInternal(memoryPanelPlatform, memoryPanelContext) },
+            btn("成功后解锁下一链接") { unlockNextMemoryAction() },
+            btn("最小化") { showMiniOverlay() }
+        ))
+        if (steps.isEmpty()) {
+            addText("暂无记忆标点。点开始记忆后，在目标 App 里点位置生成标点，真实触发验证后命名。")
+        } else {
+            steps.forEach { step ->
+                addText(PointStore.describeMemoryStep(step))
+                panel.addView(row(
+                    btn("确认/命名步骤") { showMemoryConfirmPanel(step) }
+                ))
+            }
+        }
+        val scroll = ScrollView(this).apply { addView(panel) }
+        try {
+            wm.addView(scroll, interventionParams(Gravity.BOTTOM, focusable = true))
+            interventionRoot = scroll
+            overlayMode = "memoryPanel"
+            overlayReady = true
+            overlayStatus = "记忆面板已显示：可在目标 App 内直接打开记忆，不用回主界面"
+            TaskStore.appendLog(this, overlayStatus)
+            showMemoryMarkers()
+        } catch (e: Exception) {
+            overlayReady = false
+            overlayStatus = "记忆面板添加失败：WindowManager.addView 失败：${e.javaClass.simpleName}: ${e.message}"
+            TaskStore.appendLog(this, overlayStatus)
+        }
+    }
+
+    private fun unlockNextMemoryAction() {
+        if (!memorySuccessUnlocked) {
+            Toast.makeText(this, "成功门控未解锁：只有发送成功/结果验证/发布成功后解锁", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (memoryReplayContext == PointStore.CONTEXT_COMMENT) {
+            val links = TaskStore.loadCommentInputs(this).first
+            val next = links.firstOrNull { it != memoryReplayLink }
+            if (!next.isNullOrBlank()) {
+                memoryReplayLink = next
+                memorySuccessUnlocked = false
+                memorySuccessGateText = "成功门控：已按用户确认打开下一链接；下一链接仍需验证发送成功后解锁。"
+                openLinkOnly(this, next)
+                showMemoryPanel(memoryReplayPlatform, memoryReplayContext)
+                return
+            }
+        }
+        memorySuccessGateText = "成功门控：已解锁下一动作；请手动打开下一链接/下一项后，再点按记忆执行。"
+        Toast.makeText(this, "已解锁：请手动打开下一项后按记忆执行", Toast.LENGTH_SHORT).show()
+        showMemoryPanel(memoryReplayPlatform, memoryReplayContext)
+    }
+
+    private fun memoryExpectedPackage(): String {
+        return PlatformRegistry.packageFor(memoryReplayPlatform)
+    }
+
+    private fun memoryFailure(category: String, step: PointStore.MemoryStep?, cause: String, nextStep: String) {
+        memoryReplayRunning = false
+        val stepText = if (step == null) "记忆执行" else "记忆标点 #${step.markerNumber} ${step.label}"
+        val message = searchFailureMessage(
+            category = category,
+            step = stepText,
+            platform = memoryReplayPlatform,
+            expectedPackage = memoryExpectedPackage().ifBlank { "未知" },
+            actualPackage = currentForegroundPackage(),
+            cause = cause,
+            nextStep = nextStep
+        )
+        memoryPanelMessage = message
+        lastStatus = message
+        saveCurrentErrorReport(this, message, "")
+        TaskStore.appendLog(this, message)
+        showMemoryPanel(memoryReplayPlatform, memoryReplayContext)
+    }
+
+    private fun startMemoryReplayInternal(platform: String, context: String) {
+        val gate = gateFailureReason()
+        if (gate != null) {
+            memoryPanelMessage = gate
+            lastStatus = gate
+            TaskStore.appendLog(this, gate)
+            showMemoryPanel(platform, context)
+            return
+        }
+        val info = platformInfoOrFail(platform) ?: return
+        val ctx = PointStore.normalizeMemoryContext(context)
+        val steps = PointStore.loadMemorySteps(this, info.label, ctx)
+        memoryReplayPlatform = info.label
+        memoryReplayContext = ctx
+        memoryPanelPlatform = info.label
+        memoryPanelContext = ctx
+        if (steps.isEmpty()) {
+            memoryFailure("MEMORY_NO_STEPS", null, "没有已保存的记忆标点。", "请先开始记忆，点目标位置生成标点，真实触发验证后命名保存。")
+            return
+        }
+        val unconfirmed = steps.firstOrNull { !it.confirmed && it.confidence < 70 && it.triggerResult == "TRIGGERED" }
+        if (unconfirmed != null) {
+            memoryFailure("MEMORY_STEP_UNCONFIRMED", unconfirmed, "这个记忆标点置信度不足且未确认命名。", "请点确认/命名步骤，确认角色和期望转换后再按记忆执行。")
+            return
+        }
+        memoryReplaySteps = steps
+        memoryReplayIndex = 0
+        memoryReplayAttempts = 0
+        memoryReplayResultsVerified = false
+        memoryReplayLinkRecorded = false
+        memoryReplayComment = TaskStore.loadCommentInputs(this).second
+        memoryReplayTopic = configuredMemoryText(PointStore.CONTEXT_TOPIC_SEARCH)
+        memoryReplayCaption = TaskStore.loadVideoInputs(this).caption
+        memoryReplayLink = TaskStore.loadCommentInputs(this).first.firstOrNull().orEmpty()
+        memorySuccessUnlocked = false
+        memorySuccessGateText = "成功门控：未解锁；只有发送成功/结果验证/发布成功后解锁下一链接或下一动作。"
+        val snapshot = captureMemorySnapshot()
+        memoryReplayBaselineOutside = snapshot.outsideProbeCount
+        memoryReplayBaselinePublishSuccess = publishSuccessCount(snapshot.allText)
+        if (ctx == PointStore.CONTEXT_COMMENT && memoryReplayComment.isBlank()) {
+            memoryFailure("MEMORY_COMMENT_MISSING", null, "评论内容为空。", "请先在软件内填写要评论的内容。")
+            return
+        }
+        if (ctx == PointStore.CONTEXT_TOPIC_SEARCH && memoryReplayTopic.isBlank()) {
+            memoryFailure("SEARCH_INPUT_FAILED", null, "话题为空。", "请先填写话题后再按记忆执行。")
+            return
+        }
+        memoryReplayRunning = true
+        running = false
+        searchRunning = false
+        loopRunning = false
+        pausedForHuman = false
+        memoryPanelMessage = ""
+        lastStatus = "按记忆执行开始：${PointStore.contextDisplayName(ctx)} · ${info.label}，共 ${steps.size} 个记忆标点；每个标点都要手势完成加转换验证。"
+        TaskStore.appendLog(this, lastStatus)
+        showMiniOverlay()
+        openMemoryReplayTargetIfNeeded()
+    }
+
+    private fun openMemoryReplayTargetIfNeeded() {
+        val expected = memoryExpectedPackage()
+        val foreground = currentForegroundPackage()
+        if (foreground == expected) {
+            handler.postDelayed({ runMemoryReplayStep() }, 800L)
+            return
+        }
+        if (memoryReplayContext == PointStore.CONTEXT_COMMENT && memoryReplayLink.isNotBlank()) {
+            Thread {
+                val result = LinkResolver.openVideoLinkDetailed(this, memoryReplayLink)
+                handler.post {
+                    if (!memoryReplayRunning) return@post
+                    if (!result.success) {
+                        memoryFailure("MEMORY_OPEN_LINK_FAILED", null, result.reason, "请确认当前链接可直达目标 App，或手动打开视频页后重试。")
+                        return@post
+                    }
+                    expectedPackage = result.packageName
+                    expectedPlatform = result.platform
+                    currentTargetKey = result.targetKey
+                    handler.postDelayed({ runMemoryReplayStep() }, 2500L)
+                }
+            }.start()
+            return
+        }
+        val launch = packageManager.getLaunchIntentForPackage(expected)
+        if (launch == null) {
+            val category = if (memoryReplayContext == PointStore.CONTEXT_TOPIC_SEARCH) "SEARCH_APP_NOT_INSTALLED" else "MEMORY_APP_NOT_INSTALLED"
+            memoryFailure(category, null, "手机没装 $memoryReplayPlatform，需要下载/安装所选 App；这不是搜索框缺失。", "下载/安装 $memoryReplayPlatform 并登录后重试。")
+            return
+        }
+        try {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(launch)
+            handler.postDelayed({ runMemoryReplayStep() }, 2500L)
+        } catch (e: Exception) {
+            val category = if (memoryReplayContext == PointStore.CONTEXT_TOPIC_SEARCH) "SEARCH_APP_OPEN_FAILED" else "MEMORY_APP_OPEN_FAILED"
+            memoryFailure(category, null, "打开 $memoryReplayPlatform 出错 ${e.javaClass.simpleName}: ${e.message}", "请手动打开 $memoryReplayPlatform 后重试。")
+        }
+    }
+
+    private fun memoryConfiguredTextForReplay(): String {
+        return when (memoryReplayContext) {
+            PointStore.CONTEXT_TOPIC_SEARCH -> memoryReplayTopic
+            PointStore.CONTEXT_VIDEO_PUBLISH -> memoryReplayCaption
+            else -> memoryReplayComment
+        }
+    }
+
+    private fun runMemoryReplayStep() {
+        if (!memoryReplayRunning) return
+        if (memoryReplayIndex >= memoryReplaySteps.size) {
+            finishMemoryReplay()
+            return
+        }
+        val step = memoryReplaySteps[memoryReplayIndex]
+        val root = rootInActiveWindow
+        if (root == null) {
+            memoryFailure(if (memoryReplayContext == PointStore.CONTEXT_TOPIC_SEARCH) "SEARCH_WRONG_FOREGROUND" else "MEMORY_WRONG_FOREGROUND", step, "拿不到当前窗口，无法验证目标 App 前台。", "请打开 $memoryReplayPlatform 后重试。")
+            return
+        }
+        val pkg = root.packageName?.toString() ?: ""
+        val expected = memoryExpectedPackage()
+        if (pkg in browserPackages || pkg != expected) {
+            memoryFailure(if (memoryReplayContext == PointStore.CONTEXT_TOPIC_SEARCH) "SEARCH_WRONG_FOREGROUND" else "MEMORY_WRONG_FOREGROUND", step, "当前前台不是目标 App。", "请打开 $memoryReplayPlatform 目标页面后重试；已停止，不回退浏览器。")
+            return
+        }
+        val allText = treeText(root)
+        val blockCategory = loginOrSecurityCategory(allText)
+        if (blockCategory != null) {
+            val category = if (memoryReplayContext == PointStore.CONTEXT_TOPIC_SEARCH) blockCategory else if (blockCategory == "SEARCH_CAPTCHA_OR_SECURITY") "MEMORY_CAPTCHA_OR_SECURITY" else "MEMORY_LOGIN_REQUIRED"
+            memoryFailure(category, step, if (blockCategory == "SEARCH_CAPTCHA_OR_SECURITY") "$memoryReplayPlatform 出现验证码或安全检查。" else "$memoryReplayPlatform 需要登录。", loginOrSecurityNextStep(blockCategory))
+            return
+        }
+        TaskStore.appendLog(this, "按记忆执行：记忆标点 #${step.markerNumber} ${step.label} ${PointStore.actionDisplayName(step.actionType)} 期望=${step.expectedTransition}")
+        when (step.actionType) {
+            PointStore.ACTION_INPUT_TEXT -> executeMemoryInputStep(step, memoryReplayComment, false)
+            PointStore.ACTION_INPUT_TOPIC -> executeMemoryInputStep(step, memoryReplayTopic, true)
+            PointStore.ACTION_INPUT_CAPTION -> executeMemoryInputStep(step, memoryReplayCaption, false)
+            PointStore.ACTION_RECORD_LINK -> executeMemoryRecordLinkStep(step)
+            PointStore.ACTION_VERIFY_RESULTS -> executeMemoryVerifyStep(step)
+            PointStore.ACTION_VERIFY_SEND_SUCCESS -> executeMemoryVerifyStep(step)
+            PointStore.ACTION_VERIFY_PUBLISH_SUCCESS -> executeMemoryVerifyStep(step)
+            else -> executeMemoryTapStep(step)
+        }
+    }
+
+    private fun advanceMemoryReplay() {
+        val completed = memoryReplaySteps.getOrNull(memoryReplayIndex)
+        if (completed?.role == PointStore.ROLE_SEARCH_SUBMIT || completed?.actionType == PointStore.ACTION_VERIFY_RESULTS) {
+            memoryReplayResultsVerified = true
+        }
+        if (completed?.actionType == PointStore.ACTION_RECORD_LINK) {
+            memoryReplayLinkRecorded = true
+        }
+        memoryReplayIndex++
+        memoryReplayAttempts = 0
+        showMemoryMarkers()
+        handler.postDelayed({ runMemoryReplayStep() }, 800L)
+    }
+
+    private fun executeMemoryTapStep(step: PointStore.MemoryStep) {
+        val before = captureMemorySnapshot()
+        if (step.role == PointStore.ROLE_SEND) {
+            memoryReplayBaselineOutside = before.outsideProbeCount
+        }
+        val semantic = PointStore.loadSemantic(this, memoryReplayPlatform, step.role)
+        if (semantic != null && step.role != PointStore.ROLE_CUSTOM) {
+            val probe = if (memoryReplayContext == PointStore.CONTEXT_COMMENT) memoryReplayComment.trim().replace(Regex("\\s+"), " ").take(12) else ""
+            executeSemanticPoint(memoryReplayPlatform, step.role, "记忆标点 #${step.markerNumber}", memoryReplayTopic, probe) { gestureOk, transitionOk, msg ->
+                if (!memoryReplayRunning) return@executeSemanticPoint
+                if (gestureOk && transitionOk) {
+                    advanceMemoryReplay()
+                } else {
+                    val category = when {
+                        step.role == PointStore.ROLE_SEND -> "MEMORY_SEND_SUCCESS_NOT_VERIFIED"
+                        step.role == PointStore.ROLE_SEARCH_BOX -> "SEARCH_BOX_NOT_FOUND"
+                        step.role == PointStore.ROLE_SEARCH_SUBMIT -> "SEARCH_SUBMIT_FAILED"
+                        step.role == PointStore.ROLE_PUBLISH_SUBMIT -> "MEMORY_PUBLISH_SUCCESS_NOT_VERIFIED"
+                        else -> "MEMORY_TRANSITION_FAILED"
+                    }
+                    memoryFailure(category, step, "记忆标点手势完成=$gestureOk，转换验证=$transitionOk。$msg", "请查看该标点命名和期望转换，必要时重新记忆这个标点。")
+                }
+            }
+            return
+        }
+        val root = rootInActiveWindow ?: run {
+            memoryFailure("MEMORY_WRONG_FOREGROUND", step, "拿不到当前窗口。", "请打开 $memoryReplayPlatform 后重试。")
+            return
+        }
+        val node = findNodeBySignature(root, step.nodeSignature) ?: findRoleNode(root, step.role, memoryReplayPlatform)
+        fun verifyAfter(gestureOk: Boolean, method: String) {
+            handler.postDelayed({
+                if (!memoryReplayRunning) return@postDelayed
+                val after = captureMemorySnapshot()
+                val transitionOk = gestureOk && verifyMemoryTransition(step, before, after, memoryConfiguredTextForReplay())
+                TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 回放验证：方法=$method 手势完成=$gestureOk 转换验证=$transitionOk before=${snapshotSummary(before)} after=${snapshotSummary(after)}")
+                if (transitionOk) {
+                    advanceMemoryReplay()
+                } else if (node != null && memoryReplayAttempts < 1) {
+                    memoryReplayAttempts++
+                    tapAtFraction(step.x, step.y, "记忆标点 #${step.markerNumber}") { ok -> verifyAfter(ok, "标点坐标点击") }
+                } else {
+                    val category = when {
+                        step.role == PointStore.ROLE_SEND -> "MEMORY_SEND_SUCCESS_NOT_VERIFIED"
+                        step.role == PointStore.ROLE_SEARCH_BOX -> "SEARCH_BOX_NOT_FOUND"
+                        step.role == PointStore.ROLE_SEARCH_SUBMIT -> "SEARCH_SUBMIT_FAILED"
+                        step.role == PointStore.ROLE_PUBLISH_SUBMIT -> "MEMORY_PUBLISH_SUCCESS_NOT_VERIFIED"
+                        else -> "MEMORY_TRANSITION_FAILED"
+                    }
+                    memoryFailure(category, step, "记忆标点手势完成=$gestureOk，但没有出现期望转换：${step.expectedTransition}", "请重新记忆这个标点，或确认/命名步骤后再试。")
+                }
+            }, if (step.role == PointStore.ROLE_SEND || step.role == PointStore.ROLE_PUBLISH_SUBMIT) 1500L else 1000L)
+        }
+        if (node != null) {
+            if (step.actionType == PointStore.ACTION_FOCUS_INPUT) {
+                clickNode(node)
+                val focused = node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                verifyAfter(focused, "控件聚焦")
+            } else if (clickNode(node)) {
+                verifyAfter(true, "控件点击")
+            } else {
+                tapNodeCenter(node, "记忆标点 #${step.markerNumber}") { ok -> verifyAfter(ok, "控件坐标点击") }
+            }
+        } else {
+            tapAtFraction(step.x, step.y, "记忆标点 #${step.markerNumber}") { ok -> verifyAfter(ok, "标点坐标点击") }
+        }
+    }
+
+    private fun executeMemoryInputStep(step: PointStore.MemoryStep, text: String, isTopic: Boolean) {
+        if (text.isBlank()) {
+            memoryFailure(if (isTopic) "SEARCH_INPUT_FAILED" else "MEMORY_INPUT_FAILED", step, "配置内容为空。", "请先填写配置内容后再按记忆执行。")
+            return
+        }
+        val root = rootInActiveWindow ?: run {
+            memoryFailure("MEMORY_WRONG_FOREGROUND", step, "拿不到当前窗口。", "请打开 $memoryReplayPlatform 后重试。")
+            return
+        }
+        val input = if (isTopic) findSearchBox(root, memoryReplayPlatform) else if (step.role == PointStore.ROLE_CAPTION_INPUT) findCaptionInput(root) else findEditableCommentBox(root)
+        if (input == null) {
+            memoryFailure(if (isTopic) "SEARCH_BOX_NOT_FOUND" else "MEMORY_INPUT_NOT_FOUND", step, "没有找到可输入的输入框。", "请重新记忆输入框标点，或手动点输入框打开键盘后重试。")
+            return
+        }
+        clickNode(input)
+        input.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        handler.postDelayed({
+            if (!memoryReplayRunning) return@postDelayed
+            val freshRoot = rootInActiveWindow
+            val freshInput = if (isTopic) {
+                freshRoot?.let { findSearchBox(it, memoryReplayPlatform) }
+            } else if (step.role == PointStore.ROLE_CAPTION_INPUT) {
+                freshRoot?.let { findCaptionInput(it) }
+            } else {
+                freshRoot?.let { findEditableCommentBox(it) }
+            } ?: input
+            val ok = if (isTopic) {
+                searchPlatform = memoryReplayPlatform
+                searchTopic = text
+                fillSearchText(freshInput, text).first
+            } else {
+                fillCommentText(freshInput, text, text.take(12))
+            }
+            val after = captureMemorySnapshot()
+            val verified = ok && if (isTopic) after.editableText.contains(text) else inputMatchesComment(after.editableText, text)
+            TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 输入验证：键盘聚焦后输入验证=$verified 期望=${step.expectedTransition} after=${snapshotSummary(after)}")
+            if (verified) {
+                if (memoryReplayContext == PointStore.CONTEXT_COMMENT) memoryReplayBaselineOutside = after.outsideProbeCount
+                advanceMemoryReplay()
+            } else {
+                memoryFailure(if (isTopic) "SEARCH_INPUT_FAILED" else "MEMORY_INPUT_FAILED", step, "输入框已聚焦，但文本设置/粘贴失败或文本不匹配。", "请重新记忆输入标点，或手动输入后重试。")
+            }
+        }, 900L)
+    }
+
+    private fun executeMemoryRecordLinkStep(step: PointStore.MemoryStep) {
+        val inputs = TaskStore.loadResearchInputs(this).copy(platform = memoryReplayPlatform, topic = memoryReplayTopic)
+        val root = rootInActiveWindow ?: run {
+            memoryFailure("SEARCH_WRONG_FOREGROUND", step, "拿不到当前窗口。", "请打开 $memoryReplayPlatform 结果页后重试。")
+            return
+        }
+        val link = LinkResolver.extractResearchLink(memoryReplayPlatform, treeText(root))
+        recordCurrentResearchLinkInternal(inputs)
+        if (link.isNullOrBlank()) {
+            memoryFailure("SEARCH_LINK_NOT_EXPOSED", step, "当前页没有暴露 URL 或平台 ID；已保存待补链接，不编造 URL。", "请打开分享/复制链接页面，或手动补链接后重试。")
+            return
+        }
+        TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 记录链接成功：$link")
+        advanceMemoryReplay()
+    }
+
+    private fun executeMemoryVerifyStep(step: PointStore.MemoryStep) {
+        val after = captureMemorySnapshot()
+        val ok = when (step.actionType) {
+            PointStore.ACTION_VERIFY_RESULTS -> {
+                val info = PlatformRegistry.find(memoryReplayPlatform)
+                val root = rootInActiveWindow
+                info != null && root != null && verifiedSearchResults(root, info)
+            }
+            PointStore.ACTION_VERIFY_SEND_SUCCESS -> sendSuccessVerified(memoryReplayBaselineOutside, after, memoryReplayComment)
+            PointStore.ACTION_VERIFY_PUBLISH_SUCCESS -> publishSuccessCount(after.allText) > memoryReplayBaselinePublishSuccess
+            else -> verifyMemoryTransition(step, after, after, memoryConfiguredTextForReplay())
+        }
+        if (ok) {
+            advanceMemoryReplay()
+        } else {
+            val category = when (step.actionType) {
+                PointStore.ACTION_VERIFY_RESULTS -> if (hasNoResultsText(after.allText)) "SEARCH_NO_RESULTS" else "SEARCH_SUBMIT_FAILED"
+                PointStore.ACTION_VERIFY_SEND_SUCCESS -> "MEMORY_SEND_SUCCESS_NOT_VERIFIED"
+                PointStore.ACTION_VERIFY_PUBLISH_SUCCESS -> "MEMORY_PUBLISH_SUCCESS_NOT_VERIFIED"
+                else -> "MEMORY_TRANSITION_FAILED"
+            }
+            memoryFailure(category, step, "没有验证到期望状态：${step.expectedTransition}", "请停在正确页面后重试，或重新记忆这个标点。")
+        }
+    }
+
+    private fun finishMemoryReplay() {
+        val after = captureMemorySnapshot()
+        val ok = when (memoryReplayContext) {
+            PointStore.CONTEXT_TOPIC_SEARCH -> {
+                val info = PlatformRegistry.find(memoryReplayPlatform)
+                val root = rootInActiveWindow
+                memoryReplayResultsVerified || memoryReplayLinkRecorded || (info != null && root != null && verifiedSearchResults(root, info))
+            }
+            PointStore.CONTEXT_VIDEO_PUBLISH -> publishSuccessCount(after.allText) > memoryReplayBaselinePublishSuccess
+            else -> sendSuccessVerified(memoryReplayBaselineOutside, after, memoryReplayComment)
+        }
+        if (!ok) {
+            val category = when (memoryReplayContext) {
+                PointStore.CONTEXT_TOPIC_SEARCH -> if (hasNoResultsText(after.allText)) "SEARCH_NO_RESULTS" else "SEARCH_SUBMIT_FAILED"
+                PointStore.CONTEXT_VIDEO_PUBLISH -> "MEMORY_PUBLISH_SUCCESS_NOT_VERIFIED"
+                else -> "MEMORY_SEND_SUCCESS_NOT_VERIFIED"
+            }
+            val cause = when (memoryReplayContext) {
+                PointStore.CONTEXT_TOPIC_SEARCH -> "记忆标点已执行完，但没有验证到期望包名前台和结果状态/结果卡片。"
+                PointStore.CONTEXT_VIDEO_PUBLISH -> "记忆标点已执行完，但没有验证到发布成功状态新出现；点发布本身不算成功。"
+                else -> "记忆标点已执行完，但没有验证到发送成功；键盘关闭本身不算成功。"
+            }
+            memoryFailure(category, memoryReplaySteps.lastOrNull(), cause, "请停在正确页面后重试，或重新记忆失败标点。")
+            return
+        }
+        memoryReplayRunning = false
+        memorySuccessUnlocked = true
+        memorySuccessGateText = "成功门控：已验证成功，成功后解锁下一链接/下一动作；下一动作仍需用户确认，不自动跑队列。"
+        if (memoryReplayContext == PointStore.CONTEXT_COMMENT && currentTargetKey.isNotBlank()) {
+            TaskStore.recordCommentedTarget(this, currentTargetKey)
+        }
+        lastStatus = when (memoryReplayContext) {
+            PointStore.CONTEXT_TOPIC_SEARCH -> "记忆执行成功：结果页已验证；成功后解锁下一动作，需用户确认后继续。"
+            PointStore.CONTEXT_VIDEO_PUBLISH -> "记忆执行成功：发布成功已验证；成功后解锁下一动作，需用户确认后继续。"
+            else -> "记忆执行成功：发送成功已验证；成功后解锁下一链接，需用户确认后继续。"
+        }
+        TaskStore.appendLog(this, lastStatus)
+        showMemoryPanel(memoryReplayPlatform, memoryReplayContext)
     }
 
     private fun startSearchAssistInternal(platform: String, topic: String, quantity: Int) {
@@ -3243,6 +4668,11 @@ class AutomationService : AccessibilityService() {
             }
         ))
         panel.addView(row(
+            btn("记忆") { showMemoryPanel(platformForIntervention(), memoryPanelContext) },
+            btn("开始记忆") { startMemoryInternal(platformForIntervention(), memoryPanelContext) },
+            btn("按记忆执行当前链接/当前项") { startMemoryReplayInternal(platformForIntervention(), memoryPanelContext) }
+        ))
+        panel.addView(row(
             btn("保存报告") {
                 saveCurrentErrorReport(this, reason, note.text?.toString() ?: "")
                 Toast.makeText(this, "错误报告已保存", Toast.LENGTH_SHORT).show()
@@ -3278,7 +4708,10 @@ class AutomationService : AccessibilityService() {
         val semanticSummary = PointStore.roles.joinToString(" · ") { role ->
             "${PointStore.roleDisplayName(role)}=${PointStore.describe(this, platform, role)}"
         }
-        interventionStatus?.text = "实时状态：$lastStatus\n悬浮按钮：$overlayStatus\n触发自检：$triggerSelfTestStatus\n最新日志：$lastLog\n语义点位：$platform · $semanticSummary"
+        val memorySummary = PointStore.memoryContexts.joinToString(" · ") { ctx ->
+            "${PointStore.contextDisplayName(ctx)}=${PointStore.memoryCount(this, platform, ctx)}个标点"
+        }
+        interventionStatus?.text = "实时状态：$lastStatus\n悬浮按钮：$overlayStatus\n触发自检：$triggerSelfTestStatus\n最新日志：$lastLog\n记忆：$platform · $memorySummary\n$memorySuccessGateText\n语义点位：$platform · $semanticSummary"
         val root = rootInActiveWindow
         val pkg = root?.packageName?.toString() ?: "拿不到窗口"
         val txt = root?.let { treeText(it).replace(Regex("\\s+"), " ").trim().take(180) } ?: ""
@@ -3306,7 +4739,12 @@ class AutomationService : AccessibilityService() {
             TaskStore.appendLog(this, overlayStatus)
             return
         }
-        val mini = Button(this).apply {
+        val mini = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(235, 15, 23, 42))
+            setPadding(8, 8, 8, 8)
+        }
+        mini.addView(Button(this).apply {
             text = "控"
             textSize = 15f
             setTextColor(Color.WHITE)
@@ -3320,7 +4758,19 @@ class AutomationService : AccessibilityService() {
                     showInterventionPanel(panelReason.ifBlank { "悬浮控制窗" }, pauseAutomation = pausedForHuman)
                 }, 250L)
             }
-        }
+        })
+        mini.addView(Button(this).apply {
+            text = "记忆"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.argb(235, 37, 99, 235))
+            setOnClickListener {
+                overlayTapEchoCount++
+                lastOverlayTapEchoAtMillis = System.currentTimeMillis()
+                TaskStore.appendLog(this@AutomationService, "悬浮按钮回显：右侧“记忆”按钮被点击，直接打开记忆面板，不回主界面。")
+                showMemoryPanel(platformFromForegroundOrSelected(memoryPanelPlatform), memoryPanelContext)
+            }
+        })
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -3333,11 +4783,12 @@ class AutomationService : AccessibilityService() {
             interventionRoot = mini
             overlayMode = "mini"
             overlayReady = true
-            overlayStatus = "悬浮按钮已显示：TYPE_ACCESSIBILITY_OVERLAY 添加成功，右侧“控”按钮可见"
+            overlayStatus = "悬浮按钮已显示：TYPE_ACCESSIBILITY_OVERLAY 添加成功，右侧“控/记忆”按钮可见；目标 App 内可直接打开记忆"
             TaskStore.appendLog(this, overlayStatus)
+            if (memoryActive || memoryReplayRunning) showMemoryMarkers()
         } catch (e: Exception) {
             overlayReady = false
-            overlayStatus = "悬浮按钮添加失败：WindowManager.addView 失败：${e.javaClass.simpleName}: ${e.message}"
+            overlayStatus = "悬浮按钮添加失败：WindowManager.addView 失败：${e.javaClass.simpleName}: ${e.message}；记忆入口不可用"
             TaskStore.appendLog(this, overlayStatus)
         }
     }
@@ -4096,11 +5547,12 @@ class AutomationService : AccessibilityService() {
         var suspended = false
         if (suspendOwnOverlays) {
             removeCalibration()
+            removeMemoryMarkers()
             if (interventionRoot != null) {
                 removeIntervention()
                 suspended = true
             }
-            TaskStore.appendLog(this, "$label：点位真实点击验证，点击前已移除校准/预览和自身悬浮层，避免拦截手势（$coordText）")
+            TaskStore.appendLog(this, "$label：点位真实点击验证，点击前已移除校准/预览、记忆标点和自身悬浮层，避免拦截手势（$coordText）")
         }
         gestureInProgress = true
         val path = Path().apply {
@@ -4112,6 +5564,15 @@ class AutomationService : AccessibilityService() {
             .build()
         var finished = false
         fun restoreOverlay() {
+            if (memoryActive) {
+                showMemoryBar()
+                return
+            }
+            if (memoryReplayRunning) {
+                showMiniOverlay()
+                showMemoryMarkers()
+                return
+            }
             if (!suspended) return
             if (pausedForHuman) {
                 showInterventionPanel(panelReason.ifBlank { lastFailureReason.ifBlank { "悬浮控制窗" } })
@@ -4162,9 +5623,12 @@ class AutomationService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         syncActive = false
+        memoryActive = false
+        memoryReplayRunning = false
         searchRunning = false
         loopRunning = false
         removeCalibration()
+        removeMemoryMarkers()
         removeIntervention()
         overlayReady = false
         overlayStatus = "悬浮按钮已移除：无障碍服务已解绑"
@@ -4176,9 +5640,12 @@ class AutomationService : AccessibilityService() {
 
     override fun onDestroy() {
         syncActive = false
+        memoryActive = false
+        memoryReplayRunning = false
         searchRunning = false
         loopRunning = false
         removeCalibration()
+        removeMemoryMarkers()
         removeIntervention()
         overlayReady = false
         overlayStatus = "悬浮按钮已移除：无障碍服务已销毁"

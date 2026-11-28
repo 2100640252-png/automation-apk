@@ -71,9 +71,9 @@ class MainActivity : ComponentActivity() {
 
     fun currentVersionName(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "4.5.0"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "4.6.0"
         } catch (_: Exception) {
-            "4.5.0"
+            "4.6.0"
         }
     }
 
@@ -87,7 +87,7 @@ class MainActivity : ComponentActivity() {
 
     fun openAccessibilitySettings() {
         PermissionHelper.openAccessibilitySettings(this)
-        taskStatus = "已打开无障碍设置：开启“自动化屏幕控制”后回来，屏幕右侧应出现“控”按钮。"
+        taskStatus = "已打开无障碍设置：开启“自动化屏幕控制”后回来，屏幕右侧应出现“控/记忆”按钮。"
         refreshState()
     }
 
@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         AutomationService.showOverlayNow(this)
-        taskStatus = "已请求恢复悬浮按钮：看右侧“控”按钮和日志里的添加结果。"
+        taskStatus = "已请求恢复悬浮按钮：看右侧“控/记忆”按钮和日志里的添加结果。"
         refreshState()
     }
 
