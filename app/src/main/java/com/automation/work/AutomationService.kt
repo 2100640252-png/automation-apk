@@ -2200,13 +2200,13 @@ class AutomationService : AccessibilityService() {
     private fun waitForPendingTrigger(token: Int) {
         val pending = memoryPendingMarker ?: return
         if (token != memoryPendingToken || !memoryActive) return
-        waitUntilStable(6000L) {
+        waitUntilStable(timeoutMs = 6000L, condition = {
             val current = memoryPendingMarker ?: return@waitUntilStable false
             if (token != memoryPendingToken || !memoryActive) return@waitUntilStable false
             val after = captureMemorySnapshot()
             val inferred = inferMemoryStep(current.before, after, current.tappedNode, current.markerNumber)
             memoryTriggerVerification(current.before, after, inferred).first
-        } { verifyPendingMemoryMarker(token, true) }
+        }, onDone = { verifyPendingMemoryMarker(token, true) })
     }
 
     private fun verifyPendingMemoryMarker(token: Int, recheck: Boolean = false) {
@@ -3537,17 +3537,17 @@ class AutomationService : AccessibilityService() {
             }
             var lastAfter: WindowSnapshot? = null
             val timeout = if (step.role == PointStore.ROLE_SEND || step.role == PointStore.ROLE_PUBLISH_SUBMIT) 7000L else 5000L
-            waitUntilStable(timeout) {
+            waitUntilStable(timeoutMs = timeout, condition = {
                 if (!memoryReplayRunning) return@waitUntilStable false
                 val after = captureMemorySnapshot()
                 lastAfter = after
                 verifyMemoryTransition(step, before, after, memoryConfiguredTextForReplay())
-            } { transitionOk ->
+            }, onDone = { transitionOk: Boolean ->
                 if (!memoryReplayRunning) return@waitUntilStable
                 val after = lastAfter ?: captureMemorySnapshot()
                 TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 回放验证：方法=$method 手势完成=$gestureOk 等待引擎转换验证=$transitionOk $matchInfo before=${snapshotSummary(before)} after=${snapshotSummary(after)}")
                 if (transitionOk) advanceMemoryReplay() else if (allowNodeRetry) tryNodeRetry() else failMemoryTap(gestureOk, method)
-            }
+            })
         }
         verifyAfterRef = { gestureOk, method, allowNodeRetry, allowRecheck -> verifyAfter(gestureOk, method, allowNodeRetry, allowRecheck) }
         tapAtFraction(step.x, step.y, "记忆标点 #${step.markerNumber}") { ok -> verifyAfter(ok, "记忆坐标真实触碰", allowNodeRetry = true, allowRecheck = true) }
