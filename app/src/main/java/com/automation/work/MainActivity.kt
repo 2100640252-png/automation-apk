@@ -40,6 +40,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -160,12 +162,41 @@ private fun StatusCard(context: Context, refresh: Int) {
                 SmallAction("开无障碍设置") {
                     context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }
-                SmallAction("触碰自测") {
+                val composeView = androidx.compose.ui.platform.LocalView.current
+                var selfTestPassed by remember { mutableStateOf(false) }
+                var expectingTap by remember { mutableStateOf(false) }
+                var testCenter by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+                Button(
+                    onClick = {
+                        if (expectingTap) {
+                            selfTestPassed = true
+                            expectingTap = false
+                            CoordStore.appendLog(context, "触碰自测通过：软件手势真实点中自测按钮")
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (selfTestPassed) Accent else Color(0xFF334155),
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        val pos = coords.positionInWindow()
+                        val loc = IntArray(2)
+                        composeView.getLocationOnScreen(loc)
+                        testCenter = androidx.compose.ui.geometry.Offset(
+                            loc[0] + pos.x + coords.size.width / 2f,
+                            loc[1] + pos.y + coords.size.height / 2f
+                        )
+                    }
+                ) { Text(if (selfTestPassed) "自测已通过" else "自测目标按钮", fontSize = 13.sp) }
+                SmallAction("开始触碰自测") {
                     val service = AutomationService.instance
                     if (service == null) {
                         Toast.makeText(context, "先开无障碍", Toast.LENGTH_SHORT).show()
                     } else {
-                        service.runTouchSelfTest()
+                        selfTestPassed = false
+                        expectingTap = true
+                        service.runTouchSelfTestAt(testCenter.x.toInt(), testCenter.y.toInt())
                     }
                 }
             }

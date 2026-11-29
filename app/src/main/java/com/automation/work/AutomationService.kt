@@ -74,6 +74,21 @@ class AutomationService : AccessibilityService() {
     private var swipeStartX = 0.5f
     private var swipeStartY = 0.5f
 
+    private var feedbackView: View? = null
+
+    private fun displaySize(): Pair<Int, Int> {
+        return if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            @Suppress("DEPRECATION")
+            val metrics = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels to metrics.heightPixels
+        }
+    }
+
     private var currentCategory: CoordCategory = CoordCategory.COMMENT
     private var lastForegroundPackage: String = ""
     private var executionCancelled = false
@@ -114,9 +129,9 @@ class AutomationService : AccessibilityService() {
         val rect = Rect()
         source.getBoundsInScreen(rect)
         if (rect.width() <= 0 || rect.height() <= 0) return
-        val metrics = resources.displayMetrics
-        val xFrac = (rect.centerX().toFloat() / metrics.widthPixels).coerceIn(0f, 1f)
-        val yFrac = (rect.centerY().toFloat() / metrics.heightPixels).coerceIn(0f, 1f)
+        val (dispW, dispH) = displaySize()
+        val xFrac = (rect.centerX().toFloat() / dispW).coerceIn(0f, 1f)
+        val yFrac = (rect.centerY().toFloat() / dispH).coerceIn(0f, 1f)
         val step = CoordStep(
             id = CoordStore.newId(),
             name = CoordStore.nextDefaultName(this, category),
@@ -128,6 +143,7 @@ class AutomationService : AccessibilityService() {
         val steps = CoordStore.addStep(this, category, step)
         statusLine = "标记中：${category.label} 已记 ${steps.size} 个点"
         CoordStore.appendLog(this, "标记记录：${category.label} ${step.describe()}")
+        showFeedbackDot(xFrac, yFrac, steps.size.toString())
         updatePanelStatus()
         notifyState()
     }
@@ -222,17 +238,23 @@ class AutomationService : AccessibilityService() {
     }
 
     private fun dispatchStepGesture(category: CoordCategory, steps: List<CoordStep>, index: Int, step: CoordStep) {
-        val metrics = resources.displayMetrics
-        val x = step.xFrac * metrics.widthPixels
-        val y = step.yFrac * metrics.heightPixels
+        val (dispW, dispH) = displaySize()
+        val x = step.xFrac * dispW
+        val y = step.yFrac * dispH
         val path = Path().apply { moveTo(x, y) }
         val duration = when (step.action) {
             StepAction.SWIPE -> {
-                path.lineTo(step.x2Frac * metrics.widthPixels, step.y2Frac * metrics.heightPixels)
+                path.lineTo(step.x2Frac * dispW, step.y2Frac * dispH)
                 320L
             }
-            StepAction.LONG_PRESS -> 650L
-            else -> 60L
+            StepAction.LONG_PRESS -> {
+                path.lineTo(x + 1f, y + 1f)
+                650L
+            }
+            else -> {
+                path.lineTo(x + 1f, y + 1f)
+                90L
+            }
         }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, duration))
@@ -308,23 +330,28 @@ class AutomationService : AccessibilityService() {
         notifyState()
     }
 
-    /** 触碰自测：派发一次屏幕中心点击，只验证手势通道真实可用。 */
-    fun runTouchSelfTest() {
-        val metrics = resources.displayMetrics
-        val path = Path().apply { moveTo(metrics.widthPixels / 2f, metrics.heightPixels / 2f) }
+    /** 触碰自测：派发一次指定位置点击，只验证手势通道真实可用。 */
+    fun runTouchSelfTestAt(xPx: Int, yPx: Int) {
+        val path = Path().apply {
+            moveTo(xPx.toFloat(), yPx.toFloat())
+            lineTo(xPx + 1f, yPx + 1f)
+        }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 90L))
             .build()
+        setOverlaysTouchable(false)
         val dispatched = dispatchGesture(
             gesture,
             object : GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
-                    statusLine = "触碰自测通过：手势已真实派发并完成"
+                    setOverlaysTouchable(true)
+                    statusLine = "触碰自测手势已派发，等自测按钮确认"
                     CoordStore.appendLog(this@AutomationService, "触碰自测通过：dispatchGesture 完成回调已收到")
                     notifyState()
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
+                    setOverlaysTouchable(true)
                     statusLine = "触碰自测失败：手势被系统取消"
                     CoordStore.appendLog(this@AutomationService, "触碰自测失败：手势被系统取消")
                     notifyState()
@@ -333,6 +360,7 @@ class AutomationService : AccessibilityService() {
             mainHandler
         )
         if (!dispatched) {
+            setOverlaysTouchable(true)
             statusLine = "触碰自测失败：手势派发被拒绝"
             CoordStore.appendLog(this, "触碰自测失败：dispatchGesture 返回 false")
             notifyState()
@@ -446,11 +474,16 @@ class AutomationService : AccessibilityService() {
         row3.addView(smallButton("加滑动") { startSwipePlacement() })
         row3.addView(smallButton("加输入") { addSpecialStep(StepAction.INPUT) })
         row3.addView(smallButton("加等待") { addSpecialStep(StepAction.WAIT) })
+        val row4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row4.addView(smallButton("放点记录") { startTapPlacement() })
+        row4.addView(smallButton("定此点") { confirmPlacement() })
+        row4.addView(smallButton("取消放点") { cancelPlacement() })
         panel.addView(title)
         panel.addView(status)
         panel.addView(row1)
         panel.addView(row2)
         panel.addView(row3)
+        panel.addView(row4)
         val params = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT, dp(8), dp(120))
         var downX = 0f
         var downY = 0f
@@ -520,6 +553,127 @@ class AutomationService : AccessibilityService() {
         notifyState()
     }
 
+    private fun startTapPlacement() {
+        placementStage = 3
+        statusLine = "放点记录：拖红点到目标位置，再点定此点"
+        showMarker()
+        updatePanelStatus()
+    }
+
+    private fun cancelPlacement() {
+        placementStage = 0
+        markerView?.let { runCatching { windowManager.removeView(it) } }
+        markerView = null
+        statusLine = "已取消放点"
+        updatePanelStatus()
+    }
+
+    private fun confirmPlacement() {
+        val params = markerParams ?: run {
+            statusLine = "没有正在放的点，先点放点记录或加滑动"
+            updatePanelStatus()
+            return
+        }
+        val (dispW, dispH) = displaySize()
+        val xFrac = ((params.x + dp(18)).toFloat() / dispW).coerceIn(0f, 1f)
+        val yFrac = ((params.y + dp(18)).toFloat() / dispH).coerceIn(0f, 1f)
+        when (placementStage) {
+            1 -> {
+                swipeStartX = xFrac
+                swipeStartY = yFrac
+                placementStage = 2
+                statusLine = "放滑动终点：拖红点到终点，再点定此点"
+                updatePanelStatus()
+            }
+            2 -> {
+                val step = CoordStep(
+                    id = CoordStore.newId(),
+                    name = CoordStore.nextDefaultName(this, currentCategory),
+                    action = StepAction.SWIPE,
+                    xFrac = swipeStartX, yFrac = swipeStartY,
+                    x2Frac = xFrac, y2Frac = yFrac, durationMs = 320L
+                )
+                val steps = CoordStore.addStep(this, currentCategory, step)
+                cancelPlacement()
+                statusLine = "滑动已记录：${currentCategory.label} 共 ${steps.size} 步"
+                CoordStore.appendLog(this, "滑动记录：${currentCategory.label} ${step.describe()}")
+                showFeedbackDot(xFrac, yFrac, steps.size.toString())
+                updatePanelStatus()
+                notifyState()
+            }
+            3 -> {
+                val step = CoordStep(
+                    id = CoordStore.newId(),
+                    name = CoordStore.nextDefaultName(this, currentCategory),
+                    action = StepAction.TAP,
+                    xFrac = xFrac, yFrac = yFrac, durationMs = 90L
+                )
+                val steps = CoordStore.addStep(this, currentCategory, step)
+                cancelPlacement()
+                statusLine = "放点已记录：${step.describe()}，正在试触发"
+                CoordStore.appendLog(this, "放点记录：${currentCategory.label} ${step.describe()}")
+                showFeedbackDot(xFrac, yFrac, steps.size.toString())
+                updatePanelStatus()
+                notifyState()
+                testTap(xFrac, yFrac)
+            }
+        }
+    }
+
+    private fun testTap(xFrac: Float, yFrac: Float) {
+        val (dispW, dispH) = displaySize()
+        val x = xFrac * dispW
+        val y = yFrac * dispH
+        val path = Path().apply {
+            moveTo(x, y)
+            lineTo(x + 1f, y + 1f)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 90L))
+            .build()
+        setOverlaysTouchable(false)
+        dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    setOverlaysTouchable(true)
+                    CoordStore.appendLog(this@AutomationService, "放点试触发已派发：(${x.toInt()},${y.toInt()})")
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    setOverlaysTouchable(true)
+                    CoordStore.appendLog(this@AutomationService, "放点试触发失败：手势被系统取消")
+                }
+            },
+            mainHandler
+        )
+    }
+
+    private fun showFeedbackDot(xFrac: Float, yFrac: Float, label: String) {
+        feedbackView?.let { runCatching { windowManager.removeView(it) } }
+        val (dispW, dispH) = displaySize()
+        val dot = TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.rgb(20, 184, 166), 16)
+        }
+        val params = overlayParams(
+            dp(32), dp(32),
+            (xFrac * dispW).toInt() - dp(16),
+            (yFrac * dispH).toInt() - dp(16)
+        ).apply {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        feedbackView = dot
+        runCatching { windowManager.addView(dot, params) }
+        mainHandler.postDelayed({
+            runCatching { windowManager.removeView(dot) }
+            if (feedbackView === dot) feedbackView = null
+        }, 900L)
+    }
+
     private fun startSwipePlacement() {
         placementStage = 1
         statusLine = "放滑动起点：拖动红点到起点，再点悬浮窗任意处确认"
@@ -559,10 +713,7 @@ class AutomationService : AccessibilityService() {
                     windowManager.updateViewLayout(marker, params)
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) confirmMarker(params)
-                    true
-                }
+                MotionEvent.ACTION_UP -> true
                 else -> false
             }
         }
@@ -604,6 +755,10 @@ class AutomationService : AccessibilityService() {
     }
 
     private fun setOverlaysTouchable(touchable: Boolean) {
+        val visibility = if (touchable) View.VISIBLE else View.INVISIBLE
+        chipView?.visibility = visibility
+        panelView?.visibility = visibility
+        markerView?.visibility = visibility
         fun apply(view: View?, params: WindowManager.LayoutParams?) {
             if (view == null || params == null) return
             params.flags = if (touchable) {
