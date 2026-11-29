@@ -86,12 +86,13 @@ object CoordStore {
             }
         }
         if (result.isEmpty()) {
-            val folder = ScriptFolder(id = 1L, name = "默认脚本夹", repeatCount = 1)
+            val defaultId = 1000L + category.ordinal
+            val folder = ScriptFolder(id = defaultId, name = "默认脚本夹", repeatCount = 1)
             result.add(folder)
             saveFolders(context, category, result)
             val legacy = prefs(context).getString("steps_${category.name}", "[]") ?: "[]"
-            prefs(context).edit().putString("steps_folder_1", legacy).apply()
-            setSelectedFolderId(context, category, 1L)
+            prefs(context).edit().putString("steps_folder_$defaultId", legacy).apply()
+            setSelectedFolderId(context, category, defaultId)
         }
         return result
     }
@@ -105,7 +106,7 @@ object CoordStore {
     }
 
     fun selectedFolderId(context: Context, category: CoordCategory): Long {
-        val id = prefs(context).getLong("selected_folder_${category.name}", 1L)
+        val id = prefs(context).getLong("selected_folder_${category.name}", 1000L + category.ordinal)
         return if (folders(context, category).any { it.id == id }) id else folders(context, category).first().id
     }
 
