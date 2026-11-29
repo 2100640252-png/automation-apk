@@ -35,6 +35,31 @@ class CoordEngineTest {
     }
 
     @Test
+    fun gestureClassifier_tapSwipeLongPress() {
+        val tap = GestureClassifier.classify(listOf(100f to 100f, 102f to 101f), 80L, 2f)
+        assertEquals(StepAction.TAP, tap)
+        val swipe = GestureClassifier.classify(listOf(100f to 500f, 100f to 300f, 100f to 100f), 300L, 2f)
+        assertEquals(StepAction.SWIPE, swipe)
+        val longPress = GestureClassifier.classify(listOf(100f to 100f, 101f to 100f), 700L, 2f)
+        assertEquals(StepAction.LONG_PRESS, longPress)
+    }
+
+    @Test
+    fun swipePath_roundTrip() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        CoordStore.saveSteps(context, CoordCategory.SEARCH, emptyList())
+        val step = CoordStep(
+            id = 7L, name = "点1", action = StepAction.SWIPE,
+            xFrac = 0.5f, yFrac = 0.8f, x2Frac = 0.5f, y2Frac = 0.2f,
+            durationMs = 300L,
+            path = listOf(0.5f to 0.8f, 0.5f to 0.5f, 0.5f to 0.2f)
+        )
+        CoordStore.addStep(context, CoordCategory.SEARCH, step)
+        val loaded = CoordStore.loadSteps(context, CoordCategory.SEARCH)
+        assertEquals(3, loaded[0].path.size)
+    }
+
+    @Test
     fun platformRegistry_routesDouyin() {
         assertEquals("com.ss.android.ugc.aweme", PlatformRegistry.packageFor("抖音"))
         assertEquals("com.smile.gifmaker", PlatformRegistry.packageFor("快手"))

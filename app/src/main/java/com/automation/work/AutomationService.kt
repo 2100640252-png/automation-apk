@@ -21,6 +21,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -75,6 +76,11 @@ class AutomationService : AccessibilityService() {
     private var swipeStartY = 0.5f
 
     private var feedbackView: View? = null
+    private var captureView: View? = null
+    private var captureParams: WindowManager.LayoutParams? = null
+    private val capturePoints = mutableListOf<Pair<Float, Float>>()
+    private var captureDownTime = 0L
+    private var captureReplaying = false
 
     private fun displaySize(): Pair<Int, Int> {
         return if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -121,6 +127,7 @@ class AutomationService : AccessibilityService() {
             lastForegroundPackage = pkg
         }
         val category = recordingCategory ?: return
+        if (captureView != null) return
         if (pkg == packageName) return
         val isClick = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
         val isLong = event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED
@@ -151,8 +158,9 @@ class AutomationService : AccessibilityService() {
     fun startRecording(category: CoordCategory) {
         currentCategory = category
         recordingCategory = category
-        statusLine = "标记中：${category.label}，正常点击目标 App 即可记录"
-        CoordStore.appendLog(this, "开始标记：${category.label}（正常点击，软件只记位置，不打断）")
+        statusLine = "全屏标点监控中：${category.label}，滑动点击会被记录并模拟"
+        CoordStore.appendLog(this, "开始标点：${category.label} 全屏监控已开，捕获点击/滑动/长按轨迹并立即模拟")
+        showCaptureOverlay()
         updatePanelStatus()
         notifyState()
     }
@@ -160,6 +168,7 @@ class AutomationService : AccessibilityService() {
     fun stopRecording() {
         val category = recordingCategory ?: return
         recordingCategory = null
+        removeCaptureOverlay()
         val count = CoordStore.loadSteps(this, category).size
         statusLine = "标记完成：${category.label} 共 $count 个点，可回软件命名（可不命名）"
         CoordStore.appendLog(this, "标记完成：${category.label} 共 $count 个点")
@@ -244,8 +253,12 @@ class AutomationService : AccessibilityService() {
         val path = Path().apply { moveTo(x, y) }
         val duration = when (step.action) {
             StepAction.SWIPE -> {
-                path.lineTo(step.x2Frac * dispW, step.y2Frac * dispH)
-                320L
+                if (step.path.size >= 2) {
+                    step.path.drop(1).forEach { path.lineTo(it.first * dispW, it.second * dispH) }
+                } else {
+                    path.lineTo(step.x2Frac * dispW, step.y2Frac * dispH)
+                }
+                step.durationMs.coerceIn(150L, 1200L)
             }
             StepAction.LONG_PRESS -> {
                 path.lineTo(x + 1f, y + 1f)
@@ -365,6 +378,171 @@ class AutomationService : AccessibilityService() {
             CoordStore.appendLog(this, "触碰自测失败：dispatchGesture 返回 false")
             notifyState()
         }
+    }
+
+    // ---------------- 全屏标点监控 ----------------
+    private fun showCaptureOverlay() {
+        if (captureView != null) return
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(10, 20, 184, 166))
+        }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            background = roundedBg(Color.argb(220, 16, 24, 40), 10)
+        }
+        val label = TextView(this).apply {
+            text = "标点监控中"
+            setTextColor(Color.rgb(153, 246, 228))
+            textSize = 12f
+        }
+        bar.addView(label)
+        bar.addView(smallButton("停止标点") { stopRecording() })
+        bar.addView(smallButton("加输入") { addSpecialStep(StepAction.INPUT) })
+        bar.addView(smallButton("加等待") { addSpecialStep(StepAction.WAIT) })
+        root.addView(
+            bar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        )
+        root.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    capturePoints.clear()
+                    capturePoints.add(event.rawX to event.rawY)
+                    captureDownTime = event.eventTime
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val last = capturePoints.lastOrNull()
+                    if (last == null || kotlin.math.abs(event.rawX - last.first) > 10f ||
+                        kotlin.math.abs(event.rawY - last.second) > 10f
+                    ) {
+                        capturePoints.add(event.rawX to event.rawY)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    capturePoints.add(event.rawX to event.rawY)
+                    finishCapture(event.eventTime - captureDownTime)
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    capturePoints.clear()
+                    true
+                }
+                else -> false
+            }
+        }
+        val params = overlayParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            0, 0
+        )
+        captureView = root
+        captureParams = params
+        windowManager.addView(root, params)
+    }
+
+    private fun removeCaptureOverlay() {
+        captureView?.let { runCatching { windowManager.removeView(it) } }
+        captureView = null
+        captureParams = null
+        capturePoints.clear()
+    }
+
+    private fun finishCapture(durationMs: Long) {
+        val category = recordingCategory ?: return
+        if (capturePoints.isEmpty() || captureReplaying) return
+        val (dispW, dispH) = displaySize()
+        val density = resources.displayMetrics.density
+        val action = GestureClassifier.classify(capturePoints, durationMs, density)
+        val pathFrac = capturePoints.map {
+            (it.first / dispW).coerceIn(0f, 1f) to (it.second / dispH).coerceIn(0f, 1f)
+        }
+        val first = pathFrac.first()
+        val last = pathFrac.last()
+        val step = CoordStep(
+            id = CoordStore.newId(),
+            name = CoordStore.nextDefaultName(this, category),
+            action = action,
+            xFrac = first.first,
+            yFrac = first.second,
+            x2Frac = last.first,
+            y2Frac = last.second,
+            durationMs = when (action) {
+                StepAction.SWIPE -> durationMs.coerceIn(150L, 1200L)
+                StepAction.LONG_PRESS -> 650L
+                else -> 90L
+            },
+            path = if (action == StepAction.SWIPE) pathFrac else emptyList()
+        )
+        val steps = CoordStore.addStep(this, category, step)
+        statusLine = "已记录：${step.describe()}（共 ${steps.size} 步），正在模拟"
+        CoordStore.appendLog(this, "全屏标点记录：${category.label} ${step.describe()}")
+        showFeedbackDot(last.first, last.second, steps.size.toString())
+        updatePanelStatus()
+        notifyState()
+        replayCapturedStep(step)
+    }
+
+    private fun replayCapturedStep(step: CoordStep) {
+        val (dispW, dispH) = displaySize()
+        val path = Path().apply {
+            moveTo(step.xFrac * dispW, step.yFrac * dispH)
+            when (step.action) {
+                StepAction.SWIPE -> {
+                    if (step.path.size >= 2) {
+                        step.path.drop(1).forEach { lineTo(it.first * dispW, it.second * dispH) }
+                    } else {
+                        lineTo(step.x2Frac * dispW, step.y2Frac * dispH)
+                    }
+                }
+                else -> lineTo(step.xFrac * dispW + 1f, step.yFrac * dispH + 1f)
+            }
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, step.durationMs.coerceAtLeast(90L)))
+            .build()
+        captureReplaying = true
+        setCaptureVisible(false)
+        val dispatched = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    captureReplaying = false
+                    setCaptureVisible(recordingCategory != null)
+                    CoordStore.appendLog(this@AutomationService, "标点模拟已派发：${step.describe()}")
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    captureReplaying = false
+                    setCaptureVisible(recordingCategory != null)
+                    CoordStore.appendLog(this@AutomationService, "标点模拟失败：手势被系统取消，${step.describe()}")
+                }
+            },
+            mainHandler
+        )
+        if (!dispatched) {
+            captureReplaying = false
+            setCaptureVisible(recordingCategory != null)
+            CoordStore.appendLog(this, "标点模拟失败：手势派发被系统拒绝，${step.describe()}")
+        }
+    }
+
+    private fun setCaptureVisible(visible: Boolean) {
+        val view = captureView ?: return
+        val params = captureParams ?: return
+        view.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        params.flags = if (visible) {
+            params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        runCatching { windowManager.updateViewLayout(view, params) }
     }
 
     // ---------------- 悬浮窗 ----------------
@@ -774,6 +952,7 @@ class AutomationService : AccessibilityService() {
     }
 
     private fun removeAllOverlays() {
+        removeCaptureOverlay()
         listOf(chipView, panelView, markerView).forEach { view ->
             view?.let { runCatching { windowManager.removeView(it) } }
         }

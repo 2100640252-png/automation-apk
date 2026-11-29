@@ -291,13 +291,13 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
     }
     Spacer(Modifier.height(8.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        SmallAction("开始标记") {
+        SmallAction("开始标点") {
             val service = AutomationService.instance
             if (service == null) {
                 Toast.makeText(context, "先开无障碍", Toast.LENGTH_SHORT).show()
             } else {
                 service.startRecording(category)
-                Toast.makeText(context, "切到$platform 正常点击，软件只记位置", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "全屏监控已开：滑动点击会被记录并模拟", Toast.LENGTH_LONG).show()
                 launchPlatform(context, platform)
             }
         }
@@ -314,7 +314,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
     Spacer(Modifier.height(10.dp))
     Text("点位（标记完可改名，也可不改）", color = MainText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
     if (steps.isEmpty()) {
-        Text("还没有点位。点开始标记，在$platform 里正常点击一遍。", color = SubText, fontSize = 13.sp)
+        Text("还没有点位。点开始标点，全屏监控会记录你的滑动和点击。", color = SubText, fontSize = 13.sp)
     }
     steps.forEachIndexed { index, step ->
         Card(

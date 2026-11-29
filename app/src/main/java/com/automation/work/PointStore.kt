@@ -36,7 +36,8 @@ data class CoordStep(
     val x2Frac: Float = 0.5f,
     val y2Frac: Float = 0.5f,
     val durationMs: Long = 0L,
-    val delayAfterMs: Long = 900L
+    val delayAfterMs: Long = 900L,
+    val path: List<Pair<Float, Float>> = emptyList()
 ) {
     fun describe(): String {
         val pos = when (action) {
@@ -78,7 +79,8 @@ object CoordStore {
                         x2Frac = o.optDouble("x2", 0.5).toFloat(),
                         y2Frac = o.optDouble("y2", 0.5).toFloat(),
                         durationMs = o.optLong("duration", 0L),
-                        delayAfterMs = o.optLong("delay", 900L)
+                        delayAfterMs = o.optLong("delay", 900L),
+                        path = parsePath(o.optJSONArray("path"))
                     )
                 )
             }
@@ -100,6 +102,7 @@ object CoordStore {
                     .put("y2", s.y2Frac.toDouble())
                     .put("duration", s.durationMs)
                     .put("delay", s.delayAfterMs)
+                    .put("path", pathToJson(s.path))
             )
         }
         prefs(context).edit().putString("steps_${category.name}", arr.toString()).apply()
@@ -110,6 +113,22 @@ object CoordStore {
         steps.add(step)
         saveSteps(context, category, steps)
         return steps
+    }
+
+    private fun parsePath(arr: JSONArray?): List<Pair<Float, Float>> {
+        if (arr == null) return emptyList()
+        val result = mutableListOf<Pair<Float, Float>>()
+        for (i in 0 until arr.length()) {
+            val pair = arr.optJSONArray(i) ?: continue
+            result.add(pair.optDouble(0, 0.5).toFloat() to pair.optDouble(1, 0.5).toFloat())
+        }
+        return result
+    }
+
+    private fun pathToJson(path: List<Pair<Float, Float>>): JSONArray {
+        val arr = JSONArray()
+        path.forEach { arr.put(JSONArray().put(it.first.toDouble()).put(it.second.toDouble())) }
+        return arr
     }
 
     fun nextDefaultName(context: Context, category: CoordCategory): String =
@@ -169,5 +188,28 @@ object CoordStore {
 
     fun clearLog(context: Context) {
         prefs(context).edit().putString(KEY_LOG, "").apply()
+    }
+}
+
+
+/** 全屏监控捕获到的原始触摸轨迹分类：只看轨迹和时长，不识别控件。 */
+object GestureClassifier {
+    fun classify(pointsPx: List<Pair<Float, Float>>, durationMs: Long, density: Float): StepAction {
+        if (pointsPx.isEmpty()) return StepAction.TAP
+        val first = pointsPx.first()
+        var maxDist = 0f
+        for (pt in pointsPx) {
+            val dx = pt.first - first.first
+            val dy = pt.second - first.second
+            val d = kotlin.math.sqrt(dx * dx + dy * dy)
+            if (d > maxDist) maxDist = d
+        }
+        val swipeThresholdPx = 36f * density
+        val longPressMaxMovePx = 24f * density
+        return when {
+            maxDist >= swipeThresholdPx -> StepAction.SWIPE
+            durationMs >= 550L && maxDist <= longPressMaxMovePx -> StepAction.LONG_PRESS
+            else -> StepAction.TAP
+        }
     }
 }
