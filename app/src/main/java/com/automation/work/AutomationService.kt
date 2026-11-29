@@ -206,11 +206,12 @@ class AutomationService : AccessibilityService() {
         }
         executing = true
         executionCancelled = false
-        statusLine = "执行中：${category.label} 共 ${steps.size} 步"
-        CoordStore.appendLog(this, "开始执行：${category.label} 共 ${steps.size} 步，平台=$platform")
+        val folder = CoordStore.selectedFolder(this, category)
+        statusLine = "执行中：${folder.name} 共 ${steps.size} 步，循环 ${folder.repeatCount} 次"
+        CoordStore.appendLog(this, "开始执行：${category.label}/${folder.name} 共 ${steps.size} 步，循环 ${folder.repeatCount} 次，平台=$platform")
         updatePanelStatus()
         notifyState()
-        runStep(category, steps, 0)
+        runStep(category, steps, 0, 1, folder.repeatCount)
     }
 
     fun stopExecution() {
@@ -222,12 +223,19 @@ class AutomationService : AccessibilityService() {
         notifyState()
     }
 
-    private fun runStep(category: CoordCategory, steps: List<CoordStep>, index: Int) {
+    private fun runStep(category: CoordCategory, steps: List<CoordStep>, index: Int, cycle: Int = 1, repeat: Int = 1) {
         if (executionCancelled) return
         if (index >= steps.size) {
+            if (cycle < repeat) {
+                CoordStore.appendLog(this, "第${cycle}轮完成，继续第${cycle + 1}/$repeat 轮")
+                statusLine = "执行中：第${cycle + 1}/$repeat 轮"
+                updatePanelStatus()
+                mainHandler.postDelayed({ runStep(category, steps, 0, cycle + 1, repeat) }, 600L)
+                return
+            }
             executing = false
-            statusLine = "执行完成：${category.label} ${steps.size} 步全部派发"
-            CoordStore.appendLog(this, "执行完成：${category.label} ${steps.size} 步全部派发完成")
+            statusLine = "执行完成：${category.label} ${steps.size} 步 × $repeat 轮全部派发"
+            CoordStore.appendLog(this, "执行完成：${category.label} ${steps.size} 步 × $repeat 轮全部派发完成")
             Toast.makeText(this, "执行完成：${category.label}", Toast.LENGTH_SHORT).show()
             updatePanelStatus()
             notifyState()
@@ -239,14 +247,14 @@ class AutomationService : AccessibilityService() {
         notifyState()
         when (step.action) {
             StepAction.WAIT -> {
-                mainHandler.postDelayed({ runStep(category, steps, index + 1) }, step.durationMs.coerceAtLeast(100L))
+                mainHandler.postDelayed({ runStep(category, steps, index + 1, cycle, repeat) }, step.durationMs.coerceAtLeast(100L))
             }
-            StepAction.INPUT -> runInputStep(category, steps, index, step)
-            else -> dispatchStepGesture(category, steps, index, step)
+            StepAction.INPUT -> runInputStep(category, steps, index, step, cycle, repeat)
+            else -> dispatchStepGesture(category, steps, index, step, cycle, repeat)
         }
     }
 
-    private fun dispatchStepGesture(category: CoordCategory, steps: List<CoordStep>, index: Int, step: CoordStep) {
+    private fun dispatchStepGesture(category: CoordCategory, steps: List<CoordStep>, index: Int, step: CoordStep, cycle: Int = 1, repeat: Int = 1) {
         val (dispW, dispH) = displaySize()
         val x = step.xFrac * dispW
         val y = step.yFrac * dispH
@@ -280,7 +288,7 @@ class AutomationService : AccessibilityService() {
                     setOverlaysTouchable(true)
                     CoordStore.appendLog(this@AutomationService, "第${index + 1}步已派发：${step.describe()}")
                     mainHandler.postDelayed(
-                        { runStep(category, steps, index + 1) },
+                        { runStep(category, steps, index + 1, cycle, repeat) },
                         step.delayAfterMs.coerceAtLeast(100L)
                     )
                 }
@@ -298,7 +306,7 @@ class AutomationService : AccessibilityService() {
         }
     }
 
-    private fun runInputStep(category: CoordCategory, steps: List<CoordStep>, index: Int, step: CoordStep) {
+    private fun runInputStep(category: CoordCategory, steps: List<CoordStep>, index: Int, step: CoordStep, cycle: Int = 1, repeat: Int = 1) {
         val text = CoordStore.text(this, category)
         if (text.isBlank()) {
             failExecution(category, index, step, "本分类文字为空，先在软件里填写${category.textLabel}")
@@ -315,14 +323,14 @@ class AutomationService : AccessibilityService() {
         val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         if (ok) {
             CoordStore.appendLog(this, "第${index + 1}步已输入文字：${step.name}")
-            mainHandler.postDelayed({ runStep(category, steps, index + 1) }, step.delayAfterMs.coerceAtLeast(100L))
+            mainHandler.postDelayed({ runStep(category, steps, index + 1, cycle, repeat) }, step.delayAfterMs.coerceAtLeast(100L))
         } else {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("automation", text))
             val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             if (pasted) {
                 CoordStore.appendLog(this, "第${index + 1}步已粘贴文字：${step.name}")
-                mainHandler.postDelayed({ runStep(category, steps, index + 1) }, step.delayAfterMs.coerceAtLeast(100L))
+                mainHandler.postDelayed({ runStep(category, steps, index + 1, cycle, repeat) }, step.delayAfterMs.coerceAtLeast(100L))
             } else {
                 failExecution(category, index, step, "文字写入和粘贴都失败")
             }
@@ -618,9 +626,11 @@ class AutomationService : AccessibilityService() {
             background = roundedBg(Color.argb(235, 16, 24, 40), 14)
         }
         val title = TextView(this).apply {
-            text = "坐标控制（拖标题移动）"
+            text = "坐标控制（按住拖动移动）"
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 14f
+            setPadding(dp(4), dp(10), dp(4), dp(10))
+            background = roundedBg(Color.rgb(30, 41, 59), 8)
         }
         val status = TextView(this).apply {
             setTextColor(Color.rgb(153, 246, 228))
@@ -667,7 +677,7 @@ class AutomationService : AccessibilityService() {
         var downY = 0f
         var startX = 0
         var startY = 0
-        title.setOnTouchListener { _, event ->
+        val dragListener = View.OnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = event.rawX; downY = event.rawY
@@ -683,6 +693,9 @@ class AutomationService : AccessibilityService() {
                 else -> false
             }
         }
+        title.setOnTouchListener(dragListener)
+        status.setOnTouchListener(dragListener)
+        panel.setOnTouchListener(dragListener)
         panelView = panel
         panelParams = params
         windowManager.addView(panel, params)
@@ -712,7 +725,8 @@ class AutomationService : AccessibilityService() {
     private fun updatePanelStatus() {
         mainHandler.post {
             val count = CoordStore.loadSteps(this, currentCategory).size
-            panelStatus?.text = "$statusLine\n${currentCategory.label} 点位：$count 个"
+            val folder = CoordStore.selectedFolder(this, currentCategory)
+            panelStatus?.text = "$statusLine\n${currentCategory.label}/${folder.name} 点位：$count 个，循环 ${folder.repeatCount} 次"
             recordButton?.text = if (recordingCategory == null) "开始标记" else "停止标记"
         }
     }

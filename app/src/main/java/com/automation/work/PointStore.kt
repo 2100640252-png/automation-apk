@@ -52,6 +52,12 @@ data class CoordStep(
     private fun pct(v: Float): String = "${(v * 100).toInt()}%"
 }
 
+data class ScriptFolder(
+    val id: Long,
+    val name: String,
+    val repeatCount: Int = 1
+)
+
 object CoordStore {
     private const val PREFS = "coord_store_v5"
     private const val KEY_LOG = "log"
@@ -60,9 +66,121 @@ object CoordStore {
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    // ---------- 点位 ----------
+    // ---------- 脚本夹 ----------
+    fun folders(context: Context, category: CoordCategory): MutableList<ScriptFolder> {
+        val raw = prefs(context).getString("folders_${category.name}", "") ?: ""
+        val result = mutableListOf<ScriptFolder>()
+        if (raw.isNotBlank()) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    result.add(
+                        ScriptFolder(
+                            id = o.optLong("id", i.toLong()),
+                            name = o.optString("name", "脚本夹${i + 1}"),
+                            repeatCount = o.optInt("repeat", 1).coerceIn(1, 20)
+                        )
+                    )
+                }
+            }
+        }
+        if (result.isEmpty()) {
+            val folder = ScriptFolder(id = 1L, name = "默认脚本夹", repeatCount = 1)
+            result.add(folder)
+            saveFolders(context, category, result)
+            val legacy = prefs(context).getString("steps_${category.name}", "[]") ?: "[]"
+            prefs(context).edit().putString("steps_folder_1", legacy).apply()
+            setSelectedFolderId(context, category, 1L)
+        }
+        return result
+    }
+
+    private fun saveFolders(context: Context, category: CoordCategory, folders: List<ScriptFolder>) {
+        val arr = JSONArray()
+        folders.forEach { f ->
+            arr.put(JSONObject().put("id", f.id).put("name", f.name).put("repeat", f.repeatCount))
+        }
+        prefs(context).edit().putString("folders_${category.name}", arr.toString()).apply()
+    }
+
+    fun selectedFolderId(context: Context, category: CoordCategory): Long {
+        val id = prefs(context).getLong("selected_folder_${category.name}", 1L)
+        return if (folders(context, category).any { it.id == id }) id else folders(context, category).first().id
+    }
+
+    fun setSelectedFolderId(context: Context, category: CoordCategory, folderId: Long) {
+        prefs(context).edit().putLong("selected_folder_${category.name}", folderId).apply()
+    }
+
+    fun selectedFolder(context: Context, category: CoordCategory): ScriptFolder {
+        val id = selectedFolderId(context, category)
+        return folders(context, category).first { it.id == id }
+    }
+
+    fun createFolder(context: Context, category: CoordCategory, name: String): ScriptFolder {
+        val list = folders(context, category)
+        val folder = ScriptFolder(id = newId(), name = name.ifBlank { "脚本夹${list.size + 1}" }, repeatCount = 1)
+        list.add(folder)
+        saveFolders(context, category, list)
+        setSelectedFolderId(context, category, folder.id)
+        return folder
+    }
+
+    fun renameFolder(context: Context, category: CoordCategory, folderId: Long, name: String) {
+        val list = folders(context, category).map {
+            if (it.id == folderId) it.copy(name = name.ifBlank { it.name }) else it
+        }
+        saveFolders(context, category, list)
+    }
+
+    fun deleteFolder(context: Context, category: CoordCategory, folderId: Long) {
+        val list = folders(context, category)
+        if (list.size <= 1) return
+        val next = list.filter { it.id != folderId }
+        saveFolders(context, category, next)
+        prefs(context).edit().remove("steps_folder_$folderId").apply()
+        if (selectedFolderId(context, category) == folderId) {
+            setSelectedFolderId(context, category, next.first().id)
+        }
+    }
+
+    fun setFolderRepeat(context: Context, category: CoordCategory, folderId: Long, repeat: Int) {
+        val list = folders(context, category).map {
+            if (it.id == folderId) it.copy(repeatCount = repeat.coerceIn(1, 20)) else it
+        }
+        saveFolders(context, category, list)
+    }
+
+    fun loadFolderSteps(context: Context, folderId: Long): MutableList<CoordStep> {
+        val raw = prefs(context).getString("steps_folder_$folderId", "[]") ?: "[]"
+        return parseSteps(raw)
+    }
+
+    fun saveFolderSteps(context: Context, folderId: Long, steps: List<CoordStep>) {
+        prefs(context).edit().putString("steps_folder_$folderId", stepsToJson(steps)).apply()
+    }
+
+    fun copyStepToClipboard(context: Context, step: CoordStep) {
+        prefs(context).edit().putString("clipboard_step", stepsToJson(listOf(step))).apply()
+    }
+
+    fun pasteStepFromClipboard(context: Context, folderId: Long): Boolean {
+        val raw = prefs(context).getString("clipboard_step", "") ?: ""
+        if (raw.isBlank()) return false
+        val copied = parseSteps(raw).firstOrNull() ?: return false
+        val steps = loadFolderSteps(context, folderId)
+        steps.add(copied.copy(id = newId()))
+        saveFolderSteps(context, folderId, steps)
+        return true
+    }
+
+    // ---------- 点位（当前脚本夹） ----------
     fun loadSteps(context: Context, category: CoordCategory): MutableList<CoordStep> {
-        val raw = prefs(context).getString("steps_${category.name}", "[]") ?: "[]"
+        return loadFolderSteps(context, selectedFolderId(context, category))
+    }
+
+    private fun parseSteps(raw: String): MutableList<CoordStep> {
         val result = mutableListOf<CoordStep>()
         runCatching {
             val arr = JSONArray(raw)
@@ -89,6 +207,10 @@ object CoordStore {
     }
 
     fun saveSteps(context: Context, category: CoordCategory, steps: List<CoordStep>) {
+        saveFolderSteps(context, selectedFolderId(context, category), steps)
+    }
+
+    private fun stepsToJson(steps: List<CoordStep>): String {
         val arr = JSONArray()
         steps.forEach { s ->
             arr.put(
@@ -105,7 +227,7 @@ object CoordStore {
                     .put("path", pathToJson(s.path))
             )
         }
-        prefs(context).edit().putString("steps_${category.name}", arr.toString()).apply()
+        return arr.toString()
     }
 
     fun addStep(context: Context, category: CoordCategory, step: CoordStep): List<CoordStep> {

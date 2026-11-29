@@ -48,7 +48,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 
 private val Bg = Color(0xFF0F172A)
 private val SurfaceColor = Color(0xFF1E293B)
@@ -157,6 +165,32 @@ private fun StatusCard(context: Context, refresh: Int) {
                 fontWeight = FontWeight.Bold
             )
             Text(AutomationService.statusLine, color = SubText, fontSize = 13.sp)
+            Spacer(Modifier.height(6.dp))
+            var updateStatus by remember { mutableStateOf("更新：未检查") }
+            var updateUrl by remember { mutableStateOf("") }
+            val scope = androidx.compose.runtime.rememberCoroutineScope()
+            Text(updateStatus, color = SubText, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SmallAction("检查更新") {
+                    updateStatus = "更新：检查中"
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) { UpdateManager.check(context) }
+                        updateStatus = result.first
+                        updateUrl = result.second
+                    }
+                }
+                SmallAction("下载安装更新") {
+                    if (updateUrl.isBlank()) {
+                        updateStatus = "更新：先检查更新"
+                    } else {
+                        updateStatus = "更新：下载中"
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) { UpdateManager.downloadAndInstall(context, updateUrl) }
+                            updateStatus = if (ok) "更新：已打开安装" else "更新：下载或安装失败，看日志"
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SmallAction("开无障碍设置") {
@@ -312,6 +346,73 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
         SmallAction("停止") { AutomationService.instance?.stopExecution() }
     }
     Spacer(Modifier.height(10.dp))
+    var folders by remember(category, refresh) { mutableStateOf(CoordStore.folders(context, category)) }
+    var selectedFolderId by remember(category, refresh) { mutableStateOf(CoordStore.selectedFolderId(context, category)) }
+    val selectedFolder = folders.firstOrNull { it.id == selectedFolderId } ?: folders.first()
+    Text("脚本夹", color = MainText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        folders.forEach { folder ->
+            Button(
+                onClick = {
+                    selectedFolderId = folder.id
+                    CoordStore.setSelectedFolderId(context, category, folder.id)
+                    steps = CoordStore.loadFolderSteps(context, folder.id)
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (folder.id == selectedFolderId) Accent else SurfaceColor,
+                    contentColor = Color.White
+                ),
+                shape = RoundedCornerShape(8.dp)
+            ) { Text(folder.name, fontSize = 13.sp) }
+        }
+    }
+    var folderNameDraft by remember(selectedFolderId) { mutableStateOf(selectedFolder.name) }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedTextField(
+            value = folderNameDraft,
+            onValueChange = { folderNameDraft = it },
+            label = { Text("脚本夹名字") },
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = {
+            CoordStore.renameFolder(context, category, selectedFolderId, folderNameDraft)
+            folders = CoordStore.folders(context, category)
+        }) { Text("重命名", fontSize = 12.sp) }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SmallAction("新建脚本夹") {
+            val folder = CoordStore.createFolder(context, category, "")
+            folders = CoordStore.folders(context, category)
+            selectedFolderId = folder.id
+            steps = CoordStore.loadFolderSteps(context, folder.id)
+        }
+        SmallAction("删除脚本夹") {
+            CoordStore.deleteFolder(context, category, selectedFolderId)
+            folders = CoordStore.folders(context, category)
+            selectedFolderId = CoordStore.selectedFolderId(context, category)
+            steps = CoordStore.loadFolderSteps(context, selectedFolderId)
+        }
+        SmallAction("粘贴动作") {
+            val ok = CoordStore.pasteStepFromClipboard(context, selectedFolderId)
+            Toast.makeText(context, if (ok) "已粘贴到${selectedFolder.name}" else "还没有复制动作", Toast.LENGTH_SHORT).show()
+            steps = CoordStore.loadFolderSteps(context, selectedFolderId)
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("循环次数：${selectedFolder.repeatCount}", color = MainText, fontSize = 13.sp)
+        SmallAction("-") {
+            CoordStore.setFolderRepeat(context, category, selectedFolderId, selectedFolder.repeatCount - 1)
+            folders = CoordStore.folders(context, category)
+        }
+        SmallAction("+") {
+            CoordStore.setFolderRepeat(context, category, selectedFolderId, selectedFolder.repeatCount + 1)
+            folders = CoordStore.folders(context, category)
+        }
+    }
+    Spacer(Modifier.height(6.dp))
     Text("点位（标记完可改名，也可不改）", color = MainText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
     if (steps.isEmpty()) {
         Text("还没有点位。点开始标点，全屏监控会记录你的滑动和点击。", color = SubText, fontSize = 13.sp)
@@ -354,6 +455,10 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
                             steps = next
                         }
                     }) { Text("下移", fontSize = 12.sp) }
+                    TextButton(onClick = {
+                        CoordStore.copyStepToClipboard(context, step)
+                        Toast.makeText(context, "已复制：${step.name}", Toast.LENGTH_SHORT).show()
+                    }) { Text("复制", fontSize = 12.sp) }
                     TextButton(onClick = {
                         val next = steps.toMutableList()
                         next.removeAt(index)
@@ -443,4 +548,95 @@ private fun launchPlatform(context: Context, platform: String) {
     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     context.startActivity(intent)
     CoordStore.appendLog(context, "已打开平台：$platform（$pkg）")
+}
+
+
+object UpdateManager {
+    private const val LATEST_URL =
+        "https://api.github.com/repos/2100640252-png/automation-apk/releases/latest"
+
+    fun check(context: Context): Pair<String, String> {
+        return try {
+            val conn = URL(LATEST_URL).openConnection() as HttpURLConnection
+            conn.connectTimeout = 15000
+            conn.readTimeout = 15000
+            conn.setRequestProperty("Accept", "application/vnd.github+json")
+            val body = conn.inputStream.bufferedReader().readText()
+            val json = JSONObject(body)
+            val assets = json.optJSONArray("assets")
+            var url = ""
+            var digest = ""
+            var tag = json.optString("tag_name", "")
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val asset = assets.getJSONObject(i)
+                    if (asset.optString("name") == "app-release.apk") {
+                        url = asset.optString("browser_download_url")
+                        digest = asset.optString("digest").removePrefix("sha256:")
+                    }
+                }
+            }
+            if (url.isBlank()) {
+                CoordStore.appendLog(context, "检查更新失败：最新发布没有 APK 附件")
+                return "更新：没找到安装包" to ""
+            }
+            val currentDigest = sha256(File(context.applicationInfo.sourceDir))
+            if (digest.isNotBlank() && digest == currentDigest) {
+                "更新：已是最新（$tag）" to ""
+            } else {
+                CoordStore.appendLog(context, "检查更新：发现新版 $tag")
+                "更新：有新版 $tag，可下载安装" to url
+            }
+        } catch (e: Exception) {
+            CoordStore.appendLog(context, "检查更新失败：${e.javaClass.simpleName} ${e.message}")
+            "更新：检查失败，看日志" to ""
+        }
+    }
+
+    fun downloadAndInstall(context: Context, url: String): Boolean {
+        return try {
+            val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+            val file = File(dir, "app-update.apk")
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.connectTimeout = 20000
+            conn.readTimeout = 60000
+            conn.instanceFollowRedirects = true
+            conn.inputStream.use { input ->
+                file.outputStream().use { output -> input.copyTo(output) }
+            }
+            if (file.length() <= 0L) {
+                CoordStore.appendLog(context, "更新下载失败：文件为空")
+                return false
+            }
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                context,
+                context.packageName + ".fileprovider",
+                file
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            CoordStore.appendLog(context, "更新已下载并打开安装：${file.length()} 字节")
+            true
+        } catch (e: Exception) {
+            CoordStore.appendLog(context, "更新下载安装失败：${e.javaClass.simpleName} ${e.message}")
+            false
+        }
+    }
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(8192)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
 }

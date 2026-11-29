@@ -60,6 +60,21 @@ class CoordEngineTest {
     }
 
     @Test
+    fun scriptFolders_createRenameRepeatCopyPaste() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val folder = CoordStore.createFolder(context, CoordCategory.COMMENT, "测试夹")
+        CoordStore.renameFolder(context, CoordCategory.COMMENT, folder.id, "改名夹")
+        CoordStore.setFolderRepeat(context, CoordCategory.COMMENT, folder.id, 3)
+        val renamed = CoordStore.folders(context, CoordCategory.COMMENT).first { it.id == folder.id }
+        assertEquals("改名夹", renamed.name)
+        assertEquals(3, renamed.repeatCount)
+        val step = CoordStep(id = 9L, name = "点1", action = StepAction.TAP, xFrac = 0.5f, yFrac = 0.5f)
+        CoordStore.copyStepToClipboard(context, step)
+        assertTrue(CoordStore.pasteStepFromClipboard(context, folder.id))
+        assertEquals(1, CoordStore.loadFolderSteps(context, folder.id).size)
+    }
+
+    @Test
     fun platformRegistry_routesDouyin() {
         assertEquals("com.ss.android.ugc.aweme", PlatformRegistry.packageFor("抖音"))
         assertEquals("com.smile.gifmaker", PlatformRegistry.packageFor("快手"))
