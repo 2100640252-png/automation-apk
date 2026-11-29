@@ -582,6 +582,10 @@ class AutomationService : AccessibilityService() {
     private var memoryPendingMarker: PendingMemoryMarker? = null
     private var memoryMarkerLocked: Boolean = false
     private var memoryPendingToken: Int = 0
+    private var memoryCaptureFeedback: String = ""
+    private var memoryLastCaptureKey: String = ""
+    private var memoryLastCaptureAtMillis: Long = 0L
+    private var memoryWindowCaptureToken: Int = 0
     private var memoryBaselineOutside: Int = 0
     private var memoryBaselinePublishSuccess: Int = 0
     private var memoryReplayRunning: Boolean = false
@@ -1694,6 +1698,10 @@ class AutomationService : AccessibilityService() {
         memoryReplayRunning = false
         memoryPendingMarker = null
         memoryMarkerLocked = false
+        memoryCaptureFeedback = ""
+        memoryLastCaptureKey = ""
+        memoryLastCaptureAtMillis = 0L
+        memoryWindowCaptureToken++
         removeMemoryMarkers()
     }
 
@@ -1732,6 +1740,10 @@ class AutomationService : AccessibilityService() {
         memoryActive = true
         memoryPendingMarker = null
         memoryMarkerLocked = false
+        memoryCaptureFeedback = ""
+        memoryLastCaptureKey = ""
+        memoryLastCaptureAtMillis = 0L
+        memoryWindowCaptureToken++
         memorySuccessUnlocked = false
         memorySuccessGateText = "成功门控：未解锁；只有发送成功/结果验证/发布成功后解锁下一链接或下一动作。"
         memoryLastSnapshot = captureMemorySnapshot()
@@ -1763,10 +1775,128 @@ class AutomationService : AccessibilityService() {
         memoryActive = false
         memoryPendingMarker = null
         memoryMarkerLocked = false
+        memoryWindowCaptureToken++
         val count = PointStore.memoryCount(this, memoryPlatform, memoryContext)
         lastStatus = "记忆已停止：${PointStore.contextDisplayName(memoryContext)} · $memoryPlatform 已保存 $count 个记忆标点。"
         TaskStore.appendLog(this, lastStatus)
         if (showPanel) showMemoryPanel(memoryPlatform, memoryContext) else showMiniOverlay()
+    }
+
+    private fun showMemoryCaptureFeedback(message: String, toast: Boolean = true) {
+        memoryCaptureFeedback = message
+        lastStatus = message
+        TaskStore.appendLog(this, message)
+        if (toast) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        if (memoryActive && !memoryMarkerLocked && calibrationRoot == null && (interventionRoot == null || overlayMode == "memory")) showMemoryBar()
+    }
+
+    private fun memoryCaptureKey(tapped: NodeSignature): String {
+        return listOf(
+            memoryPlatform,
+            memoryContext,
+            tapped.viewId,
+            tapped.text,
+            tapped.description,
+            tapped.boundsText,
+            String.format("%.2f", tapped.x),
+            String.format("%.2f", tapped.y)
+        ).joinToString("|")
+    }
+
+    private fun memoryNodeUsable(tapped: NodeSignature): Boolean {
+        return tapped.boundsText != "0,0,0,0" && tapped.x in 0f..1f && tapped.y in 0f..1f && !(tapped.x == 0f && tapped.y == 0f)
+    }
+
+    private fun memorySavedDuplicate(tapped: NodeSignature): PointStore.MemoryStep? {
+        return PointStore.loadMemorySteps(this, memoryPlatform, memoryContext).firstOrNull { step ->
+            step.confirmed && step.triggerResult == "TRIGGERED" &&
+                (step.nodeSignature == tapped.summary() ||
+                    (kotlin.math.abs(step.x - tapped.x) < 0.03f && kotlin.math.abs(step.y - tapped.y) < 0.03f && step.nodeSignature.contains("bounds=${tapped.boundsText}")))
+        }
+    }
+
+    private fun memorySavedDuplicateForStep(step: PointStore.MemoryStep): PointStore.MemoryStep? {
+        return PointStore.loadMemorySteps(this, step.platform, step.context).firstOrNull { saved ->
+            saved.confirmed && saved.triggerResult == "TRIGGERED" && saved.role == step.role &&
+                (saved.nodeSignature == step.nodeSignature ||
+                    (kotlin.math.abs(saved.x - step.x) < 0.03f && kotlin.math.abs(saved.y - step.y) < 0.03f))
+        }
+    }
+
+    private fun memoryMeaningfulChange(before: WindowSnapshot, after: WindowSnapshot): Boolean {
+        return before.packageName != after.packageName ||
+            before.activityName != after.activityName ||
+            before.hasCommentInput != after.hasCommentInput ||
+            before.hasCommentPanel != after.hasCommentPanel ||
+            before.hasSearchEditable != after.hasSearchEditable ||
+            before.searchFocused != after.searchFocused ||
+            before.hasResults != after.hasResults ||
+            before.hasSend != after.hasSend ||
+            before.editableText != after.editableText ||
+            before.outsideProbeCount != after.outsideProbeCount ||
+            focusedEditable(before) != focusedEditable(after) ||
+            publishSuccessCount(before.allText) != publishSuccessCount(after.allText)
+    }
+
+    private fun inferMemoryTappedNode(before: WindowSnapshot, after: WindowSnapshot): NodeSignature? {
+        val configured = configuredMemoryText(memoryContext)
+        val role = when {
+            sendSuccessVerified(before.outsideProbeCount, after, configured) -> PointStore.ROLE_SEND
+            publishSuccessCount(after.allText) > publishSuccessCount(before.allText) -> PointStore.ROLE_PUBLISH_SUBMIT
+            after.hasResults && !before.hasResults -> PointStore.ROLE_SEARCH_SUBMIT
+            configured.isNotBlank() && (inputMatchesComment(after.editableText, configured) || after.editableText.contains(configured)) &&
+                !(inputMatchesComment(before.editableText, configured) || before.editableText.contains(configured)) -> when (PointStore.normalizeMemoryContext(memoryContext)) {
+                    PointStore.CONTEXT_TOPIC_SEARCH -> PointStore.ROLE_SEARCH_BOX
+                    PointStore.CONTEXT_VIDEO_PUBLISH -> PointStore.ROLE_CAPTION_INPUT
+                    else -> PointStore.ROLE_COMMENT_TEXT
+                }
+            after.hasCommentInput && !before.hasCommentInput -> PointStore.ROLE_COMMENT_ENTRY
+            focusedEditable(after) && !focusedEditable(before) -> when (PointStore.normalizeMemoryContext(memoryContext)) {
+                PointStore.CONTEXT_TOPIC_SEARCH -> PointStore.ROLE_SEARCH_BOX
+                PointStore.CONTEXT_VIDEO_PUBLISH -> PointStore.ROLE_CAPTION_INPUT
+                else -> PointStore.ROLE_COMMENT_INPUT
+            }
+            after.hasSearchEditable && (!before.hasSearchEditable || after.searchFocused) -> PointStore.ROLE_SEARCH_BOX
+            publishPageVisible(after.allText) && !publishPageVisible(before.allText) -> PointStore.ROLE_PUBLISH_ENTRY
+            else -> PointStore.ROLE_VIDEO_RESULT
+        }
+        val beforeSummaries = before.signatures.map { it.summary() }.toSet()
+        return memorySignatureFor(role, before, after, null)
+            ?: after.signatures.firstOrNull { (it.focused || it.editable) && memoryNodeUsable(it) }
+            ?: after.signatures.firstOrNull { it.clickable && it.summary() !in beforeSummaries && memoryNodeUsable(it) }
+            ?: before.signatures.firstOrNull { it.clickable && memoryNodeUsable(it) }
+    }
+
+    private fun handleMemoryClickWithoutSource() {
+        val before = memoryLastSnapshot ?: captureMemorySnapshot()
+        val after = captureMemorySnapshot()
+        val node = inferMemoryTappedNode(before, after)
+        if (node != null && memoryNodeUsable(node)) {
+            beginMemoryMarker(node, "点击(控件未暴露)", before)
+        } else {
+            memoryLastSnapshot = after
+            val expectedPkg = PlatformRegistry.packageFor(memoryPlatform)
+            showMemoryCaptureFeedback("已收到点击，但平台未暴露被点控件，未生成标点；期望包名=$expectedPkg，实际包名=${after.packageName.ifBlank { "拿不到窗口" }}。请点带按钮/输入框的位置，或重新点一次。")
+        }
+    }
+
+    private fun scheduleMemoryWindowCapture(before: WindowSnapshot) {
+        val token = ++memoryWindowCaptureToken
+        handler.postDelayed({
+            if (!memoryActive || memoryMarkerLocked || token != memoryWindowCaptureToken) return@postDelayed
+            val after = captureMemorySnapshot()
+            if (!memoryMeaningfulChange(before, after)) {
+                memoryLastSnapshot = after
+                return@postDelayed
+            }
+            val node = inferMemoryTappedNode(before, after)
+            if (node != null && memoryNodeUsable(node)) {
+                beginMemoryMarker(node, "窗口变化", before)
+            } else {
+                memoryLastSnapshot = after
+                showMemoryCaptureFeedback("页面已变化，但平台未暴露被点控件，未生成标点；请点带按钮/输入框的位置，或重新点一次。")
+            }
+        }, 350L)
     }
 
     private fun handleMemoryEvent(event: AccessibilityEvent) {
@@ -1781,8 +1911,17 @@ class AutomationService : AccessibilityService() {
         }
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                val source = event.source ?: return
-                beginMemoryMarker(nodeSignature(source), "点击")
+                val source = event.source
+                if (source == null) {
+                    handleMemoryClickWithoutSource()
+                    return
+                }
+                val tapped = nodeSignature(source)
+                if (!memoryNodeUsable(tapped)) {
+                    handleMemoryClickWithoutSource()
+                    return
+                }
+                beginMemoryMarker(tapped, "点击")
             }
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
                 val source = event.source ?: return
@@ -1801,20 +1940,54 @@ class AutomationService : AccessibilityService() {
                 if (matches) beginMemoryMarker(nodeSignature(source), "输入")
             }
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                memoryLastSnapshot = captureMemorySnapshot()
+                val before = memoryLastSnapshot
+                val after = captureMemorySnapshot()
+                if (before == null) {
+                    memoryLastSnapshot = after
+                    if (interventionRoot == null && calibrationRoot == null) showMemoryBar()
+                    return
+                }
+                if (!memoryMeaningfulChange(before, after)) {
+                    memoryLastSnapshot = after
+                    if (interventionRoot == null && calibrationRoot == null) showMemoryBar()
+                    return
+                }
+                scheduleMemoryWindowCapture(before)
                 if (interventionRoot == null && calibrationRoot == null) showMemoryBar()
             }
         }
     }
 
-    private fun beginMemoryMarker(tapped: NodeSignature, source: String) {
+    private fun beginMemoryMarker(tapped: NodeSignature, source: String, beforeOverride: WindowSnapshot? = null) {
         if (!memoryActive || memoryMarkerLocked) return
-        val before = memoryLastSnapshot ?: captureMemorySnapshot()
+        val before = beforeOverride ?: memoryLastSnapshot ?: captureMemorySnapshot()
         val expectedPkg = PlatformRegistry.packageFor(memoryPlatform)
         if (before.packageName.isBlank() || before.packageName == packageName || before.packageName in browserPackages || before.packageName != expectedPkg) {
-            TaskStore.appendLog(this, "记忆标点未生成：当前不在目标 App 窗口（期望包名=$expectedPkg，实际包名=${before.packageName.ifBlank { "拿不到窗口" }}）；请切到 $memoryPlatform 后再点。")
+            val current = captureMemorySnapshot()
+            if (current.packageName == expectedPkg) {
+                memoryLastSnapshot = current
+                showMemoryCaptureFeedback("已刷新到 $memoryPlatform 窗口，请再点一次目标位置生成记忆标点。")
+            } else {
+                showMemoryCaptureFeedback("记忆标点未生成：当前不在目标 App 窗口（期望包名=$expectedPkg，实际包名=${current.packageName.ifBlank { before.packageName.ifBlank { "拿不到窗口" } }}）；请切到 $memoryPlatform 后再点。")
+            }
             return
         }
+        val now = System.currentTimeMillis()
+        val captureKey = memoryCaptureKey(tapped)
+        if (captureKey == memoryLastCaptureKey && now - memoryLastCaptureAtMillis < 2500L) {
+            showMemoryCaptureFeedback("重复点击事件已忽略：同一位置刚识别过，未重复生成标点。")
+            return
+        }
+        val duplicate = memorySavedDuplicate(tapped)
+        if (duplicate != null) {
+            memoryLastCaptureKey = captureKey
+            memoryLastCaptureAtMillis = now
+            memoryLastSnapshot = captureMemorySnapshot()
+            showMemoryCaptureFeedback("该位置已识别为记忆标点 #${duplicate.markerNumber}（${PointStore.roleDisplayName(duplicate.role)}），已跳过重复识别。")
+            return
+        }
+        memoryLastCaptureKey = captureKey
+        memoryLastCaptureAtMillis = now
         val number = PointStore.nextMemoryMarkerNumber(this, memoryPlatform, memoryContext)
         memoryPendingMarker = PendingMemoryMarker(
             markerNumber = number,
@@ -1828,18 +2001,41 @@ class AutomationService : AccessibilityService() {
         )
         memoryMarkerLocked = true
         showMemoryMarkers()
-        TaskStore.appendLog(this, "记忆标点 #$number 已显示：来源=$source 坐标 X ${(tapped.x * 100).toInt()}% · Y ${(tapped.y * 100).toInt()}% 节点=${tapped.summary()}；等待真实触发验证，命名后继续下一个标点。")
+        memoryCaptureFeedback = "记忆标点 #$number 已截取：来源=$source 坐标 X ${(tapped.x * 100).toInt()}% · Y ${(tapped.y * 100).toInt()}% 节点=${tapped.summary()}；等待真实触发验证，命名后继续下一个标点。"
+        lastStatus = memoryCaptureFeedback
+        Toast.makeText(this, "记忆标点 #$number 已截取，等待真实触发验证", Toast.LENGTH_SHORT).show()
+        TaskStore.appendLog(this, memoryCaptureFeedback)
         val token = ++memoryPendingToken
         handler.postDelayed({ verifyPendingMemoryMarker(token) }, 900L)
     }
 
-    private fun verifyPendingMemoryMarker(token: Int) {
+    private fun verifyPendingMemoryMarker(token: Int, recheck: Boolean = false) {
         val pending = memoryPendingMarker ?: return
         if (token != memoryPendingToken || !memoryActive) return
         val after = captureMemorySnapshot()
         pending.after = after
         val inferred = inferMemoryStep(pending.before, after, pending.tappedNode, pending.markerNumber)
         val verification = memoryTriggerVerification(pending.before, after, inferred)
+        if (!verification.first && !recheck &&
+            (inferred.role == PointStore.ROLE_SEND || inferred.role == PointStore.ROLE_PUBLISH_SUBMIT) &&
+            verification.second.contains("未出现期望转换")
+        ) {
+            val waitingStep = inferred.copy(
+                triggerResult = "PENDING",
+                triggerReason = "发送/发布成功等待复检：${verification.second}",
+                confidence = minOf(inferred.confidence, 40),
+                confirmed = false,
+                updatedAt = System.currentTimeMillis()
+            )
+            pending.inferredStep = waitingStep
+            pending.triggerResult = waitingStep.triggerResult
+            pending.triggerReason = waitingStep.triggerReason
+            memoryLastSnapshot = after
+            showMemoryMarkers()
+            TaskStore.appendLog(this, "记忆标点 #${pending.markerNumber} 发送/发布成功未在首次检测出现，1.5秒后自动复检；复检前不判未触发。")
+            handler.postDelayed({ verifyPendingMemoryMarker(token, true) }, 1500L)
+            return
+        }
         val step = inferred.copy(
             triggerResult = if (verification.first) "TRIGGERED" else "NO_TRIGGER",
             triggerReason = verification.second,
@@ -1851,12 +2047,31 @@ class AutomationService : AccessibilityService() {
         pending.triggerResult = step.triggerResult
         pending.triggerReason = step.triggerReason
         memoryLastSnapshot = after
+        if (verification.first) {
+            val duplicate = memorySavedDuplicateForStep(step)
+            if (duplicate != null) {
+                memoryPendingMarker = null
+                memoryMarkerLocked = false
+                memoryCaptureFeedback = "该位置已识别为记忆标点 #${duplicate.markerNumber}（${PointStore.roleDisplayName(duplicate.role)}），已跳过重复识别。"
+                lastStatus = memoryCaptureFeedback
+                Toast.makeText(this, memoryCaptureFeedback, Toast.LENGTH_LONG).show()
+                TaskStore.appendLog(this, memoryCaptureFeedback)
+                showMemoryMarkers()
+                showMemoryBar()
+                return
+            }
+        }
         showMemoryMarkers()
         if (verification.first) {
-            TaskStore.appendLog(this, "记忆标点 #${pending.markerNumber} 真实触发已验证：${verification.second}；请命名/确认角色，命名后继续下一个标点。")
+            memoryCaptureFeedback = "记忆标点 #${pending.markerNumber} 已截取并真实触发：${PointStore.roleDisplayName(step.role)}；${verification.second}。请命名/确认角色，命名后继续下一个标点。"
+            Toast.makeText(this, "标点 #${pending.markerNumber} 已截取：${PointStore.roleDisplayName(step.role)}，请命名", Toast.LENGTH_LONG).show()
+            TaskStore.appendLog(this, memoryCaptureFeedback)
         } else {
-            TaskStore.appendLog(this, "记忆标点 #${pending.markerNumber} 未触发：${verification.second}；未推进记忆序列，请丢弃标点或重新操作。")
+            memoryCaptureFeedback = "记忆标点 #${pending.markerNumber} 已截取但未触发：${verification.second}；未推进记忆序列，请丢弃标点或重新操作。"
+            Toast.makeText(this, "标点 #${pending.markerNumber} 未触发，请看命名窗原因", Toast.LENGTH_LONG).show()
+            TaskStore.appendLog(this, memoryCaptureFeedback)
         }
+        lastStatus = memoryCaptureFeedback
         showMemoryMarkerNamingPanel(pending)
     }
 
@@ -1916,6 +2131,102 @@ class AutomationService : AccessibilityService() {
         val inputContains = after.editableText.contains(probe) || inputMatchesComment(after.editableText, commentText)
         val explicitSuccess = listOf("发送成功", "评论成功", "已发送").any { after.allText.contains(it) }
         return !inputContains && (after.outsideProbeCount > baselineOutside || explicitSuccess)
+    }
+
+    private fun memoryVerificationActionType(role: String, fallbackActionType: String): String {
+        return when (PointStore.kindToRole(role)) {
+            PointStore.ROLE_SEND -> PointStore.ACTION_VERIFY_SEND_SUCCESS
+            PointStore.ROLE_PUBLISH_SUBMIT -> PointStore.ACTION_VERIFY_PUBLISH_SUCCESS
+            PointStore.ROLE_COMMENT_TEXT -> PointStore.ACTION_INPUT_TEXT
+            PointStore.ROLE_SEARCH_SUBMIT -> PointStore.ACTION_VERIFY_RESULTS
+            PointStore.ROLE_VIDEO_RESULT -> PointStore.ACTION_OPEN_VIDEO
+            PointStore.ROLE_CAPTION_INPUT -> if (fallbackActionType == PointStore.ACTION_INPUT_CAPTION) fallbackActionType else PointStore.ACTION_TAP
+            PointStore.ROLE_SEARCH_BOX -> if (fallbackActionType == PointStore.ACTION_INPUT_TOPIC) fallbackActionType else PointStore.ACTION_TAP
+            else -> PointStore.ACTION_TAP
+        }
+    }
+
+    private fun memorySavedActionType(step: PointStore.MemoryStep, role: String, after: WindowSnapshot?): String {
+        val configured = configuredMemoryText(step.context)
+        return when (PointStore.kindToRole(role)) {
+            PointStore.ROLE_SEND, PointStore.ROLE_PUBLISH_SUBMIT, PointStore.ROLE_SEARCH_SUBMIT -> PointStore.ACTION_TAP
+            PointStore.ROLE_COMMENT_TEXT -> PointStore.ACTION_INPUT_TEXT
+            PointStore.ROLE_SEARCH_BOX -> if (step.actionType == PointStore.ACTION_INPUT_TOPIC || (after != null && configured.isNotBlank() && after.editableText.contains(configured))) PointStore.ACTION_INPUT_TOPIC else PointStore.ACTION_FOCUS_INPUT
+            PointStore.ROLE_COMMENT_INPUT -> PointStore.ACTION_FOCUS_INPUT
+            PointStore.ROLE_CAPTION_INPUT -> if (step.actionType == PointStore.ACTION_INPUT_CAPTION || (after != null && configured.isNotBlank() && inputMatchesComment(after.editableText, configured))) PointStore.ACTION_INPUT_CAPTION else PointStore.ACTION_FOCUS_INPUT
+            PointStore.ROLE_VIDEO_RESULT -> PointStore.ACTION_OPEN_VIDEO
+            PointStore.ROLE_CUSTOM -> if (step.actionType == PointStore.ACTION_RECORD_LINK) PointStore.ACTION_RECORD_LINK else PointStore.ACTION_TAP
+            else -> PointStore.ACTION_TAP
+        }
+    }
+
+    private fun memoryRoleVerificationStep(step: PointStore.MemoryStep, role: String): PointStore.MemoryStep {
+        val normalizedRole = PointStore.kindToRole(role)
+        val actionType = memoryVerificationActionType(normalizedRole, step.actionType)
+        return step.copy(
+            role = normalizedRole,
+            actionType = actionType,
+            expectedTransition = PointStore.expectedTransitionForMemory(actionType, normalizedRole)
+        )
+    }
+
+    private fun memoryRoleVerificationFailureText(role: String): String {
+        return when (PointStore.kindToRole(role)) {
+            PointStore.ROLE_SEND -> "发送成功未验证，不能保存为发送标点"
+            PointStore.ROLE_PUBLISH_SUBMIT -> "发布成功未验证，不能保存为发布标点"
+            else -> "命名复验未通过，不能按所选角色保存"
+        }
+    }
+
+    private fun summaryBool(summary: String, key: String): Boolean {
+        return Regex("$key=(true|false)").find(summary)?.groupValues?.getOrNull(1) == "true"
+    }
+
+    private fun summaryInt(summary: String, key: String): Int {
+        return Regex("$key=(-?\\d+)").find(summary)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+    }
+
+    private fun summaryPkg(summary: String): String {
+        return Regex("pkg=([^\\s]+)").find(summary)?.groupValues?.getOrNull(1).orEmpty()
+    }
+
+    private fun savedMemoryEvidenceSatisfiesRole(step: PointStore.MemoryStep, role: String): Pair<Boolean, String> {
+        val normalizedRole = PointStore.kindToRole(role)
+        val before = step.beforeSignature
+        val after = step.afterSignature
+        val signatureChanged = before != after
+        val stateChanged = listOf("input", "panel", "search", "focused", "results", "send").any { summaryBool(before, it) != summaryBool(after, it) } ||
+            summaryInt(before, "editableLen") != summaryInt(after, "editableLen") ||
+            summaryInt(before, "outside") != summaryInt(after, "outside")
+        val configured = configuredMemoryText(step.context).trim()
+        val probe = configured.replace(Regex("\\s+"), " ").take(12)
+        val expected = PointStore.expectedTransitionForMemory(memoryVerificationActionType(normalizedRole, step.actionType), normalizedRole)
+        val ok = when (normalizedRole) {
+            PointStore.ROLE_SEND -> {
+                val outsideIncreased = summaryInt(after, "outside") > summaryInt(before, "outside")
+                val inputCleared = summaryInt(after, "editableLen") == 0
+                val explicit = listOf("发送成功", "评论成功", "已发送").any { after.contains(it) } || step.trigger.contains("发送成功已识别")
+                inputCleared && (outsideIncreased || explicit)
+            }
+            PointStore.ROLE_PUBLISH_SUBMIT -> {
+                listOf("发布成功", "投稿成功", "已发布", "作品已发布").any { after.contains(it) && !before.contains(it) } || step.trigger.contains("发布成功状态新出现")
+            }
+            PointStore.ROLE_COMMENT_ENTRY -> summaryBool(after, "input") || (summaryBool(after, "panel") && !summaryBool(before, "panel"))
+            PointStore.ROLE_COMMENT_INPUT, PointStore.ROLE_CAPTION_INPUT -> (summaryBool(after, "input") && signatureChanged) || step.trigger.contains("获得焦点") || step.trigger.contains("键盘打开")
+            PointStore.ROLE_COMMENT_TEXT -> (probe.isNotBlank() && after.contains(probe) && summaryInt(after, "editableLen") > 0) || step.trigger.contains("评论输入框文字等于配置评论")
+            PointStore.ROLE_SEARCH_BOX -> summaryBool(after, "search") && (summaryBool(after, "focused") || !summaryBool(before, "search") || signatureChanged)
+            PointStore.ROLE_SEARCH_SUBMIT -> summaryBool(after, "results") || (configured.isNotBlank() && after.contains(configured) && !summaryBool(after, "search") && signatureChanged) || step.trigger.contains("结果页")
+            PointStore.ROLE_VIDEO_RESULT -> signatureChanged && summaryPkg(before) == summaryPkg(after)
+            PointStore.ROLE_PUBLISH_ENTRY -> signatureChanged && (listOf("发布", "上传", "投稿").any { after.contains(it) } || step.trigger.contains("发布/上传页面出现"))
+            PointStore.ROLE_MEDIA_SELECT -> signatureChanged && (listOf("相册", "选择", "上传", "媒体", "照片", "视频").any { after.contains(it) } || step.trigger.contains("媒体选择"))
+            PointStore.ROLE_PUBLISH_NEXT -> signatureChanged && (after.contains("下一步") || after.contains("发布") || step.trigger.contains("下一步"))
+            else -> signatureChanged || stateChanged
+        }
+        return if (ok) {
+            true to "命名复验已通过：保存证据满足期望转换：$expected"
+        } else {
+            false to "${memoryRoleVerificationFailureText(normalizedRole)}；期望转换：$expected；before=$before；after=$after"
+        }
     }
 
     private fun memorySignatureFor(role: String, before: WindowSnapshot, after: WindowSnapshot, tapped: NodeSignature?): NodeSignature? {
@@ -2101,14 +2412,30 @@ class AutomationService : AccessibilityService() {
             Toast.makeText(this, "未触发的标点不能命名保存，请丢弃标点或重新操作", Toast.LENGTH_SHORT).show()
             return
         }
+        val selectedRole = PointStore.kindToRole(role)
+        val after = captureMemorySnapshot()
+        pending.after = after
+        val verificationStep = memoryRoleVerificationStep(step, selectedRole)
+        val verification = memoryTriggerVerification(pending.before, after, verificationStep)
+        if (!verification.first) {
+            val failure = memoryRoleVerificationFailureText(selectedRole)
+            pending.triggerReason = "命名复验未通过：$failure；${verification.second}"
+            pending.inferredStep = step.copy(triggerReason = pending.triggerReason, updatedAt = System.currentTimeMillis())
+            TaskStore.appendLog(this, "记忆标点 #${pending.markerNumber} 命名复验未通过：所选角色=${PointStore.roleDisplayName(selectedRole)} 期望转换=${verificationStep.expectedTransition} before=${snapshotSummary(pending.before)} after=${snapshotSummary(after)}；标点保持锁定，请重新检测或丢弃。")
+            Toast.makeText(this, failure, Toast.LENGTH_LONG).show()
+            showMemoryMarkerNamingPanel(pending)
+            return
+        }
+        val savedActionType = memorySavedActionType(step, selectedRole, after)
         val normalized = step.copy(
-            role = PointStore.kindToRole(role),
-            label = label.ifBlank { PointStore.roleDisplayName(role) },
+            role = selectedRole,
+            actionType = savedActionType,
+            label = label.ifBlank { PointStore.roleDisplayName(selectedRole) },
             confirmed = true,
             triggerResult = "TRIGGERED",
-            triggerReason = "真实触发已验证",
-            expectedTransition = PointStore.expectedTransitionForMemory(step.actionType, role),
-            confidence = maxOf(step.confidence, 70),
+            triggerReason = verification.second,
+            expectedTransition = PointStore.expectedTransitionForMemory(savedActionType, selectedRole),
+            confidence = step.confidence,
             updatedAt = System.currentTimeMillis()
         )
         val saved = PointStore.appendMemoryStep(this, normalized)
@@ -2263,11 +2590,12 @@ class AutomationService : AccessibilityService() {
             setPadding(16, 10, 16, 10)
         }
         val label = TextView(this).apply {
-            text = if (memoryMarkerLocked) {
+            val base = if (memoryMarkerLocked) {
                 "记忆标点 #${memoryPendingMarker?.markerNumber ?: 0} 待命名，命名后继续下一个标点"
             } else {
                 "记忆中：${PointStore.contextDisplayName(memoryContext)} · $memoryPlatform · 已记 $count 步；点目标位置生成标点"
             }
+            text = if (memoryCaptureFeedback.isNotBlank()) "$base\n$memoryCaptureFeedback" else base
             setTextColor(Color.WHITE)
             textSize = 13f
         }
@@ -2309,7 +2637,14 @@ class AutomationService : AccessibilityService() {
 
     private fun showMemoryMarkerNamingPanel(pending: PendingMemoryMarker) {
         removeIntervention()
-        val wm = getSystemService(WindowManager::class.java) ?: return
+        val wm = getSystemService(WindowManager::class.java) ?: run {
+            val message = "记忆标点 #${pending.markerNumber} 已截取，但命名窗打开失败：WindowManager 不可用；请停止记忆后重新开始，或查看日志。"
+            memoryCaptureFeedback = message
+            lastStatus = message
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            TaskStore.appendLog(this, message)
+            return
+        }
         val step = pending.inferredStep
         var selectedRole = step?.role ?: PointStore.ROLE_CUSTOM
         val panel = LinearLayout(this).apply {
@@ -2327,7 +2662,8 @@ class AutomationService : AccessibilityService() {
         }
         addText("记忆标点 #${pending.markerNumber}", 17f, Color.WHITE, true)
         if (pending.triggerResult == "TRIGGERED" && step != null) {
-            addText("真实触发已验证：${pending.triggerReason}")
+            val namingFailed = pending.triggerReason.startsWith("命名复验未通过")
+            addText(if (namingFailed) pending.triggerReason else "真实触发已验证：${pending.triggerReason}", 13f, if (namingFailed) Color.rgb(254, 202, 202) else Color.rgb(203, 213, 225))
             addText("候选角色：${PointStore.roleDisplayName(selectedRole)} · 置信度 ${step.confidence}%\n触发：${step.trigger}\n坐标：X ${(step.x * 100).toInt()}% · Y ${(step.y * 100).toInt()}%\n节点：${step.nodeSignature}\n期望转换：${step.expectedTransition}")
             val labelInput = EditText(this).apply {
                 setText(step.label)
@@ -2361,6 +2697,10 @@ class AutomationService : AccessibilityService() {
                 setOnClickListener { discardPendingMemoryMarker() }
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             panel.addView(row)
+            panel.addView(Button(this).apply {
+                text = "重新检测"
+                setOnClickListener { verifyPendingMemoryMarker(memoryPendingToken) }
+            })
         } else {
             addText("未触发：${pending.triggerReason}", 14f, Color.rgb(254, 202, 202))
             addText("这个标点没有推进记忆序列。请丢弃标点后重新点目标位置，或重新检测当前窗口。")
@@ -2387,6 +2727,9 @@ class AutomationService : AccessibilityService() {
         } catch (e: Exception) {
             overlayReady = false
             overlayStatus = "记忆标点命名窗添加失败：WindowManager.addView 失败：${e.javaClass.simpleName}: ${e.message}"
+            memoryCaptureFeedback = overlayStatus
+            lastStatus = overlayStatus
+            Toast.makeText(this, overlayStatus, Toast.LENGTH_LONG).show()
             TaskStore.appendLog(this, overlayStatus)
         }
     }
@@ -2435,12 +2778,24 @@ class AutomationService : AccessibilityService() {
         row.addView(Button(this).apply {
             text = "确认保存"
             setOnClickListener {
+                val selected = PointStore.kindToRole(selectedRole)
+                val evidence = savedMemoryEvidenceSatisfiesRole(step, selected)
+                if (!evidence.first) {
+                    TaskStore.appendLog(this@AutomationService, "记忆标点 #${step.markerNumber} 改名保存被拦截：所选角色=${PointStore.roleDisplayName(selected)} ${evidence.second}；请重新记忆该标点。")
+                    Toast.makeText(this@AutomationService, memoryRoleVerificationFailureText(selected), Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                val savedActionType = memorySavedActionType(step, selected, null)
                 val updated = step.copy(
-                    role = selectedRole,
-                    label = labelInput.text?.toString()?.trim().orEmpty().ifBlank { PointStore.roleDisplayName(selectedRole) },
+                    role = selected,
+                    actionType = savedActionType,
+                    label = labelInput.text?.toString()?.trim().orEmpty().ifBlank { PointStore.roleDisplayName(selected) },
                     confirmed = true,
-                    expectedTransition = PointStore.expectedTransitionForMemory(step.actionType, selectedRole),
-                    confidence = maxOf(step.confidence, 70)
+                    triggerResult = "TRIGGERED",
+                    triggerReason = evidence.second,
+                    expectedTransition = PointStore.expectedTransitionForMemory(savedActionType, selected),
+                    confidence = step.confidence,
+                    updatedAt = System.currentTimeMillis()
                 )
                 val ok = PointStore.updateMemoryStep(this@AutomationService, updated)
                 Toast.makeText(this@AutomationService, if (ok) "记忆标点已确认" else "保存失败", Toast.LENGTH_SHORT).show()

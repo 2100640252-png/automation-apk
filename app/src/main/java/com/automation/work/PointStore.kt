@@ -513,6 +513,10 @@ object PointStore {
             createdAt = if (step.createdAt > 0L) step.createdAt else now,
             updatedAt = now
         )
+        val duplicate = existing.firstOrNull {
+            it.confirmed && it.triggerResult == "TRIGGERED" && it.nodeSignature == normalized.nodeSignature && it.role == normalized.role
+        }
+        if (duplicate != null) return duplicate
         val all = loadAllMemorySteps(context)
         all.add(normalized)
         if (!saveAllMemorySteps(context, all)) return null
@@ -582,7 +586,7 @@ object PointStore {
                 beforeSignature = step.beforeSignature,
                 afterSignature = step.afterSignature,
                 expectedTransition = step.expectedTransition.ifBlank { expectedTransitionForMemory(step.actionType, role) },
-                confidence = maxOf(step.confidence, 70),
+                confidence = step.confidence,
                 updatedAt = System.currentTimeMillis()
             )
         )
