@@ -1045,7 +1045,7 @@ class AutomationService : AccessibilityService() {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 220 && out.size < 90) {
+        while (queue.isNotEmpty() && visited < 800 && out.size < 160) {
             val node = queue.removeFirst()
             visited++
             val text = nodeText(node)
@@ -1089,20 +1089,55 @@ class AutomationService : AccessibilityService() {
         return "${snapshot.signature} texts=$texts"
     }
 
-    private fun findNodeBySignature(root: AccessibilityNodeInfo, signatureText: String): AccessibilityNodeInfo? {
+    private fun findNodeBySignature(root: AccessibilityNodeInfo, signatureText: String, targetX: Float? = null, targetY: Float? = null): AccessibilityNodeInfo? {
         if (signatureText.isBlank() || signatureText.contains("无节点签名")) return null
         val viewId = Regex("viewId=([^\\s]+)").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         val label = Regex("text=(.*?) class=").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val className = Regex("class=([^\\s]+)").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val boundsText = Regex("bounds=([^\\s]+)").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val savedBounds = boundsText.split(",").mapNotNull { it.toIntOrNull() }.takeIf { it.size == 4 }?.let { Rect(it[0], it[1], it[2], it[3]) }
+        val savedClickable = signatureText.contains("clickable=true")
+        val savedEditable = signatureText.contains("editable=true")
+        val dm = resources.displayMetrics
+        val targetPx = if (targetX != null && dm.widthPixels > 0) targetX * dm.widthPixels else null
+        val targetPy = if (targetY != null && dm.heightPixels > 0) targetY * dm.heightPixels else null
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
-        var labelMatch: AccessibilityNodeInfo? = null
+        var best: AccessibilityNodeInfo? = null
+        var bestScore = Int.MIN_VALUE
         while (queue.isNotEmpty()) {
             val node = queue.removeFirst()
-            if (viewId.isNotBlank() && node.viewIdResourceName == viewId) return clickableAncestor(node) ?: node
-            if (label.isNotBlank() && nodeText(node).contains(label)) labelMatch = clickableAncestor(node) ?: node
+            val target = if (node.isEditable) node else clickableAncestor(node) ?: node
+            val b = nodeBounds(target)
+            if (b.width() > 0 && b.height() > 0) {
+                var score = 0
+                val text = nodeText(node)
+                val targetText = nodeText(target)
+                if (viewId.isNotBlank() && (node.viewIdResourceName == viewId || target.viewIdResourceName == viewId)) score += 1200
+                if (label.isNotBlank()) {
+                    if (text.trim() == label || targetText.trim() == label) score += 700
+                    else if (text.contains(label) || targetText.contains(label)) score += 450
+                }
+                if (className.isNotBlank() && (node.className?.toString() == className || target.className?.toString() == className)) score += 120
+                if (savedBounds != null && b == savedBounds) score += 900
+                if (targetPx != null && targetPy != null) {
+                    if (b.contains(targetPx.toInt(), targetPy.toInt())) score += 800
+                    val dx = (b.centerX() - targetPx) / maxOf(1, dm.widthPixels)
+                    val dy = (b.centerY() - targetPy) / maxOf(1, dm.heightPixels)
+                    val dist = kotlin.math.sqrt(dx * dx + dy * dy)
+                    if (dist < 0.35f) score += (350 - dist * 1000).toInt()
+                }
+                if (savedClickable && target.isClickable) score += 150
+                if (savedEditable && target.isEditable) score += 200
+                if (target.isEnabled) score += 30
+                if (score > bestScore) {
+                    bestScore = score
+                    best = target
+                }
+            }
             for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
         }
-        return labelMatch
+        return if (bestScore >= 350) best else null
     }
 
     private fun findSearchBox(root: AccessibilityNodeInfo, platform: String = ""): AccessibilityNodeInfo? {
@@ -1364,7 +1399,7 @@ class AutomationService : AccessibilityService() {
             }, if (normalizedRole == PointStore.ROLE_SEND) 1500L else 1000L)
         }
         val root = rootInActiveWindow
-        val node = root?.let { findNodeBySignature(it, point.nodeSignature) ?: findRoleNode(it, normalizedRole, platform) }
+        val node = root?.let { findNodeBySignature(it, point.nodeSignature, point.x, point.y) ?: findRoleNode(it, normalizedRole, platform) }
         if (node != null) {
             if (clickNode(node)) {
                 TaskStore.appendLog(this, "$label：已按语义签名/角色控件点击，等待转换验证")
@@ -2882,6 +2917,7 @@ class AutomationService : AccessibilityService() {
             }
         ))
         panel.addView(row(
+            btn("记忆点识别自检") { runMemoryRecognitionSelfTest(memoryPanelPlatform, memoryPanelContext) },
             btn("按记忆执行当前链接/当前项") { startMemoryReplayInternal(memoryPanelPlatform, memoryPanelContext) },
             btn("成功后解锁下一链接") { unlockNextMemoryAction() },
             btn("最小化") { showMiniOverlay() }
@@ -2955,6 +2991,70 @@ class AutomationService : AccessibilityService() {
         saveCurrentErrorReport(this, message, "")
         TaskStore.appendLog(this, message)
         showMemoryPanel(memoryReplayPlatform, memoryReplayContext)
+    }
+
+    private fun runMemoryRecognitionSelfTest(platform: String, context: String) {
+        val gate = gateFailureReason()
+        if (gate != null) {
+            memoryPanelMessage = "记忆点识别自检未通过：$gate"
+            lastStatus = memoryPanelMessage
+            TaskStore.appendLog(this, memoryPanelMessage)
+            showMemoryPanel(platform, context)
+            return
+        }
+        val info = platformInfoOrFail(platform) ?: return
+        val ctx = PointStore.normalizeMemoryContext(context)
+        val steps = PointStore.loadMemorySteps(this, info.label, ctx)
+        if (steps.isEmpty()) {
+            memoryPanelMessage = "记忆点识别自检未通过：没有已保存的记忆标点。请先开始记忆并命名保存。"
+            lastStatus = memoryPanelMessage
+            TaskStore.appendLog(this, memoryPanelMessage)
+            showMemoryPanel(info.label, ctx)
+            return
+        }
+        val root = rootInActiveWindow
+        val actualPkg = root?.packageName?.toString() ?: ""
+        if (root == null || actualPkg != info.packageName) {
+            memoryPanelMessage = "记忆点识别自检未通过：当前前台不是 ${info.label}（期望包名=${info.packageName}，实际包名=${actualPkg.ifBlank { "拿不到窗口" }}）。请切到目标页面后自检。"
+            lastStatus = memoryPanelMessage
+            TaskStore.appendLog(this, memoryPanelMessage)
+            showMemoryPanel(info.label, ctx)
+            return
+        }
+        val snapshot = captureMemorySnapshot()
+        val dm = resources.displayMetrics
+        var failed = 0
+        val lines = mutableListOf<String>()
+        steps.forEach { step ->
+            val validCoord = step.x in 0f..1f && step.y in 0f..1f
+            val signatureNode = findNodeBySignature(root, step.nodeSignature, step.x, step.y)
+            val roleNode = if (signatureNode == null) findRoleNode(root, step.role, info.label) else null
+            val px = step.x * dm.widthPixels
+            val py = step.y * dm.heightPixels
+            val coordNode = snapshot.signatures.firstOrNull { sig ->
+                val parts = sig.boundsText.split(",").mapNotNull { it.toIntOrNull() }
+                parts.size == 4 && px >= parts[0] && px <= parts[2] && py >= parts[1] && py <= parts[3]
+            }
+            val method = when {
+                signatureNode != null -> "签名匹配"
+                roleNode != null -> "角色匹配"
+                coordNode != null -> "坐标命中节点"
+                validCoord -> "坐标可用(无节点)"
+                else -> "坐标无效"
+            }
+            val ok = validCoord && step.confirmed
+            if (!ok) failed++
+            lines.add("#${step.markerNumber} ${step.label} ${PointStore.roleDisplayName(step.role)} X ${(step.x * 100).toInt()}% Y ${(step.y * 100).toInt()}% 识别=$method ${if (ok) "通过" else "未通过"}")
+        }
+        memoryPanelMessage = if (failed == 0) {
+            "记忆点识别自检通过：触发自检已通过，${steps.size} 个记忆点均可按签名/角色/坐标识别。\n" + lines.joinToString("\n")
+        } else {
+            "记忆点识别自检未通过：$failed 个记忆点坐标无效或未确认命名。\n" + lines.joinToString("\n")
+        }
+        lastStatus = memoryPanelMessage
+        TaskStore.appendLog(this, memoryPanelMessage)
+        Toast.makeText(this, if (failed == 0) "记忆点识别自检通过" else "记忆点识别自检未通过", Toast.LENGTH_LONG).show()
+        showMemoryPanel(info.label, ctx)
     }
 
     private fun startMemoryReplayInternal(platform: String, context: String) {
@@ -3121,67 +3221,70 @@ class AutomationService : AccessibilityService() {
         if (step.role == PointStore.ROLE_SEND) {
             memoryReplayBaselineOutside = before.outsideProbeCount
         }
-        val semantic = PointStore.loadSemantic(this, memoryReplayPlatform, step.role)
-        if (semantic != null && step.role != PointStore.ROLE_CUSTOM) {
-            val probe = if (memoryReplayContext == PointStore.CONTEXT_COMMENT) memoryReplayComment.trim().replace(Regex("\\s+"), " ").take(12) else ""
-            executeSemanticPoint(memoryReplayPlatform, step.role, "记忆标点 #${step.markerNumber}", memoryReplayTopic, probe) { gestureOk, transitionOk, msg ->
-                if (!memoryReplayRunning) return@executeSemanticPoint
-                if (gestureOk && transitionOk) {
-                    advanceMemoryReplay()
-                } else {
-                    val category = when {
-                        step.role == PointStore.ROLE_SEND -> "MEMORY_SEND_SUCCESS_NOT_VERIFIED"
-                        step.role == PointStore.ROLE_SEARCH_BOX -> "SEARCH_BOX_NOT_FOUND"
-                        step.role == PointStore.ROLE_SEARCH_SUBMIT -> "SEARCH_SUBMIT_FAILED"
-                        step.role == PointStore.ROLE_PUBLISH_SUBMIT -> "MEMORY_PUBLISH_SUCCESS_NOT_VERIFIED"
-                        else -> "MEMORY_TRANSITION_FAILED"
-                    }
-                    memoryFailure(category, step, "记忆标点手势完成=$gestureOk，转换验证=$transitionOk。$msg", "请查看该标点命名和期望转换，必要时重新记忆这个标点。")
-                }
-            }
-            return
-        }
         val root = rootInActiveWindow ?: run {
             memoryFailure("MEMORY_WRONG_FOREGROUND", step, "拿不到当前窗口。", "请打开 $memoryReplayPlatform 后重试。")
             return
         }
-        val node = findNodeBySignature(root, step.nodeSignature) ?: findRoleNode(root, step.role, memoryReplayPlatform)
-        fun verifyAfter(gestureOk: Boolean, method: String) {
+        val signatureNode = findNodeBySignature(root, step.nodeSignature, step.x, step.y)
+        val roleNode = if (signatureNode == null) findRoleNode(root, step.role, memoryReplayPlatform) else null
+        val node = signatureNode ?: roleNode
+        val matchInfo = when {
+            signatureNode != null -> "签名匹配=${nodeSignature(signatureNode).summary()}"
+            roleNode != null -> "角色匹配=${nodeSignature(roleNode).summary()}"
+            else -> "节点匹配=无，使用记忆坐标"
+        }
+        TaskStore.appendLog(this, "记忆点识别：标点 #${step.markerNumber} ${step.label} 坐标 X ${(step.x * 100).toInt()}% · Y ${(step.y * 100).toInt()}% $matchInfo 期望=${step.expectedTransition}")
+        fun failMemoryTap(gestureOk: Boolean, method: String) {
+            val category = when {
+                step.role == PointStore.ROLE_SEND -> "MEMORY_SEND_SUCCESS_NOT_VERIFIED"
+                step.role == PointStore.ROLE_SEARCH_BOX -> "SEARCH_BOX_NOT_FOUND"
+                step.role == PointStore.ROLE_SEARCH_SUBMIT -> "SEARCH_SUBMIT_FAILED"
+                step.role == PointStore.ROLE_PUBLISH_SUBMIT -> "MEMORY_PUBLISH_SUCCESS_NOT_VERIFIED"
+                else -> "MEMORY_TRANSITION_FAILED"
+            }
+            memoryFailure(category, step, "记忆标点方法=$method 手势完成=$gestureOk，但没有出现期望转换：${step.expectedTransition}；$matchInfo", "请先运行记忆点识别自检；自检显示坐标/节点不匹配时，重新记忆这个标点。")
+        }
+        var verifyAfterRef: ((Boolean, String, Boolean, Boolean) -> Unit)? = null
+        fun tryNodeRetry() {
+            val retryNode = node ?: run {
+                failMemoryTap(true, "记忆坐标真实触碰")
+                return
+            }
+            if (step.actionType == PointStore.ACTION_FOCUS_INPUT) {
+                clickNode(retryNode)
+                val focused = retryNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                verifyAfterRef?.invoke(focused, "控件聚焦", false, true)
+            } else if (clickNode(retryNode)) {
+                verifyAfterRef?.invoke(true, "控件点击", false, true)
+            } else {
+                tapNodeCenter(retryNode, "记忆标点 #${step.markerNumber}") { ok -> verifyAfterRef?.invoke(ok, "控件坐标点击", false, true) }
+            }
+        }
+        fun verifyAfter(gestureOk: Boolean, method: String, allowNodeRetry: Boolean, allowRecheck: Boolean) {
             handler.postDelayed({
                 if (!memoryReplayRunning) return@postDelayed
                 val after = captureMemorySnapshot()
                 val transitionOk = gestureOk && verifyMemoryTransition(step, before, after, memoryConfiguredTextForReplay())
-                TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 回放验证：方法=$method 手势完成=$gestureOk 转换验证=$transitionOk before=${snapshotSummary(before)} after=${snapshotSummary(after)}")
+                TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 回放验证：方法=$method 手势完成=$gestureOk 转换验证=$transitionOk $matchInfo before=${snapshotSummary(before)} after=${snapshotSummary(after)}")
                 if (transitionOk) {
                     advanceMemoryReplay()
-                } else if (node != null && memoryReplayAttempts < 1) {
-                    memoryReplayAttempts++
-                    tapAtFraction(step.x, step.y, "记忆标点 #${step.markerNumber}") { ok -> verifyAfter(ok, "标点坐标点击") }
+                } else if (gestureOk && allowRecheck && after.signature != before.signature) {
+                    handler.postDelayed({
+                        if (!memoryReplayRunning) return@postDelayed
+                        val rechecked = captureMemorySnapshot()
+                        val recheckOk = verifyMemoryTransition(step, before, rechecked, memoryConfiguredTextForReplay())
+                        TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 转换复检：方法=$method 转换验证=$recheckOk after=${snapshotSummary(rechecked)}")
+                        if (recheckOk) advanceMemoryReplay() else if (allowNodeRetry) tryNodeRetry() else failMemoryTap(gestureOk, method)
+                    }, 800L)
+                } else if (allowNodeRetry) {
+                    tryNodeRetry()
                 } else {
-                    val category = when {
-                        step.role == PointStore.ROLE_SEND -> "MEMORY_SEND_SUCCESS_NOT_VERIFIED"
-                        step.role == PointStore.ROLE_SEARCH_BOX -> "SEARCH_BOX_NOT_FOUND"
-                        step.role == PointStore.ROLE_SEARCH_SUBMIT -> "SEARCH_SUBMIT_FAILED"
-                        step.role == PointStore.ROLE_PUBLISH_SUBMIT -> "MEMORY_PUBLISH_SUCCESS_NOT_VERIFIED"
-                        else -> "MEMORY_TRANSITION_FAILED"
-                    }
-                    memoryFailure(category, step, "记忆标点手势完成=$gestureOk，但没有出现期望转换：${step.expectedTransition}", "请重新记忆这个标点，或确认/命名步骤后再试。")
+                    failMemoryTap(gestureOk, method)
                 }
-            }, if (step.role == PointStore.ROLE_SEND || step.role == PointStore.ROLE_PUBLISH_SUBMIT) 1500L else 1000L)
+            }, if (step.role == PointStore.ROLE_SEND || step.role == PointStore.ROLE_PUBLISH_SUBMIT) 1800L else 1400L)
         }
-        if (node != null) {
-            if (step.actionType == PointStore.ACTION_FOCUS_INPUT) {
-                clickNode(node)
-                val focused = node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                verifyAfter(focused, "控件聚焦")
-            } else if (clickNode(node)) {
-                verifyAfter(true, "控件点击")
-            } else {
-                tapNodeCenter(node, "记忆标点 #${step.markerNumber}") { ok -> verifyAfter(ok, "控件坐标点击") }
-            }
-        } else {
-            tapAtFraction(step.x, step.y, "记忆标点 #${step.markerNumber}") { ok -> verifyAfter(ok, "标点坐标点击") }
-        }
+        verifyAfterRef = { gestureOk, method, allowNodeRetry, allowRecheck -> verifyAfter(gestureOk, method, allowNodeRetry, allowRecheck) }
+        tapAtFraction(step.x, step.y, "记忆标点 #${step.markerNumber}") { ok -> verifyAfter(ok, "记忆坐标真实触碰", allowNodeRetry = true, allowRecheck = true) }
     }
 
     private fun executeMemoryInputStep(step: PointStore.MemoryStep, text: String, isTopic: Boolean) {

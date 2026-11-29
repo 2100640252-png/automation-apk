@@ -12,8 +12,8 @@ android {
         applicationId = "com.automation.work"
         minSdk = 26
         targetSdk = 34
-        versionCode = 34
-        versionName = "4.6.1"
+        versionCode = 35
+        versionName = "4.6.2"
     }
 
     // 固定签名：用同一把签名钥匙签每一个 Release 包。
