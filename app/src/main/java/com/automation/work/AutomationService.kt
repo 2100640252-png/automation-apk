@@ -620,13 +620,30 @@ class AutomationService : AccessibilityService() {
         val boundsText: String,
         val clickable: Boolean,
         val editable: Boolean,
-        val focused: Boolean
+        val focused: Boolean,
+        val depth: Int = -1,
+        val indexInParent: Int = -1,
+        val parentSummary: String = "",
+        val visible: Boolean = true,
+        val enabled: Boolean = true
     ) {
         fun summary(): String {
-            val label = listOf(text, description).firstOrNull { it.isNotBlank() }?.take(40) ?: ""
-            return "text=$label class=$className viewId=$viewId bounds=$boundsText clickable=$clickable editable=$editable focused=$focused"
+            return "text=${text.take(40)} desc=${description.take(40)} class=$className viewId=$viewId bounds=$boundsText clickable=$clickable editable=$editable focused=$focused depth=$depth index=$indexInParent parent=${parentSummary.take(80)} visible=$visible enabled=$enabled"
         }
     }
+
+    private data class NodeSelector(
+        val text: String,
+        val desc: String,
+        val viewId: String,
+        val className: String,
+        val boundsText: String,
+        val clickable: Boolean,
+        val editable: Boolean,
+        val depth: Int,
+        val indexInParent: Int,
+        val parentSummary: String
+    )
 
     private data class WindowSnapshot(
         val packageName: String,
@@ -1021,7 +1038,7 @@ class AutomationService : AccessibilityService() {
         return score
     }
 
-    private fun nodeSignature(node: AccessibilityNodeInfo): NodeSignature {
+    private fun nodeSignature(node: AccessibilityNodeInfo, depth: Int = -1, indexInParent: Int = -1, parentSummary: String = ""): NodeSignature {
         val b = nodeBounds(node)
         val dm = resources.displayMetrics
         val x = if (dm.widthPixels > 0) b.centerX().toFloat() / dm.widthPixels else 0.5f
@@ -1036,25 +1053,153 @@ class AutomationService : AccessibilityService() {
             boundsText = "${b.left},${b.top},${b.right},${b.bottom}",
             clickable = node.isClickable,
             editable = node.isEditable,
-            focused = node.isFocused
+            focused = node.isFocused,
+            depth = depth,
+            indexInParent = indexInParent,
+            parentSummary = parentSummary,
+            visible = node.isVisibleToUser,
+            enabled = node.isEnabled
         )
     }
 
     private fun collectSignatures(root: AccessibilityNodeInfo): List<NodeSignature> {
         val out = mutableListOf<NodeSignature>()
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
+        val queue = ArrayDeque<Triple<AccessibilityNodeInfo, Int, Pair<Int, String>>>()
+        queue.add(Triple(root, 0, -1 to ""))
         var visited = 0
-        while (queue.isNotEmpty() && visited < 800 && out.size < 160) {
-            val node = queue.removeFirst()
+        while (queue.isNotEmpty() && visited < 1200 && out.size < 220) {
+            val (node, depth, meta) = queue.removeFirst()
             visited++
             val text = nodeText(node)
             val relevant = node.isClickable || node.isEditable || node.isFocused ||
                 listOf("评论", "搜索", "发送", "发布", "视频", "综合", "全部").any { text.contains(it) }
-            if (relevant) out.add(nodeSignature(node))
-            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(it) }
+            if (relevant) out.add(nodeSignature(node, depth, meta.first, meta.second))
+            val parentSummary = "${node.className ?: ""}:${node.viewIdResourceName ?: ""}:${nodeText(node).take(24)}"
+            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(Triple(it, depth + 1, i to parentSummary)) }
         }
         return out
+    }
+
+    private fun selectorFromSignature(sig: NodeSignature): NodeSelector {
+        return NodeSelector(sig.text, sig.description, sig.viewId, sig.className, sig.boundsText, sig.clickable, sig.editable, sig.depth, sig.indexInParent, sig.parentSummary)
+    }
+
+    private fun selectorFromStep(step: PointStore.MemoryStep): NodeSelector {
+        val sig = step.nodeSignature
+        fun field(name: String): String = Regex("$name=([^\\s]+)").find(sig)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        return NodeSelector(
+            text = step.selectorText.ifBlank { Regex("text=(.*?) desc=").find(sig)?.groupValues?.getOrNull(1)?.trim().orEmpty() },
+            desc = step.selectorDesc.ifBlank { Regex("desc=(.*?) class=").find(sig)?.groupValues?.getOrNull(1)?.trim().orEmpty() },
+            viewId = step.selectorViewId.ifBlank { field("viewId") },
+            className = step.selectorClass.ifBlank { field("class") },
+            boundsText = field("bounds"),
+            clickable = sig.contains("clickable=true"),
+            editable = sig.contains("editable=true"),
+            depth = if (step.selectorDepth >= 0) step.selectorDepth else field("depth").toIntOrNull() ?: -1,
+            indexInParent = if (step.selectorIndex >= 0) step.selectorIndex else field("index").toIntOrNull() ?: -1,
+            parentSummary = step.selectorParent.ifBlank { Regex("parent=(.*?) visible=").find(sig)?.groupValues?.getOrNull(1)?.trim().orEmpty() }
+        )
+    }
+
+    private fun findNodeBySelector(root: AccessibilityNodeInfo, selector: NodeSelector, targetX: Float? = null, targetY: Float? = null): AccessibilityNodeInfo? {
+        val dm = resources.displayMetrics
+        val targetPx = if (targetX != null && dm.widthPixels > 0) targetX * dm.widthPixels else null
+        val targetPy = if (targetY != null && dm.heightPixels > 0) targetY * dm.heightPixels else null
+        val savedBounds = selector.boundsText.split(",").mapNotNull { it.toIntOrNull() }.takeIf { it.size == 4 }?.let { Rect(it[0], it[1], it[2], it[3]) }
+        val queue = ArrayDeque<Triple<AccessibilityNodeInfo, Int, Pair<Int, String>>>()
+        queue.add(Triple(root, 0, -1 to ""))
+        var best: AccessibilityNodeInfo? = null
+        var bestScore = Int.MIN_VALUE
+        while (queue.isNotEmpty()) {
+            val (node, depth, meta) = queue.removeFirst()
+            val target = if (node.isEditable) node else clickableAncestor(node) ?: node
+            val b = nodeBounds(target)
+            if (b.width() > 0 && b.height() > 0 && target.isVisibleToUser) {
+                var score = 0
+                val nodeTextValue = node.text?.toString()?.trim() ?: ""
+                val nodeDesc = node.contentDescription?.toString()?.trim() ?: ""
+                if (selector.viewId.isNotBlank() && (node.viewIdResourceName == selector.viewId || target.viewIdResourceName == selector.viewId)) score += 1200
+                if (selector.text.isNotBlank()) {
+                    if (nodeTextValue == selector.text) score += 800 else if (nodeTextValue.contains(selector.text)) score += 500
+                }
+                if (selector.desc.isNotBlank()) {
+                    if (nodeDesc == selector.desc) score += 800 else if (nodeDesc.contains(selector.desc)) score += 500
+                }
+                if (selector.className.isNotBlank() && (node.className?.toString() == selector.className || target.className?.toString() == selector.className)) score += 150
+                if (savedBounds != null && b == savedBounds) score += 900
+                if (targetPx != null && targetPy != null) {
+                    if (b.contains(targetPx.toInt(), targetPy.toInt())) score += 800
+                    val dx = (b.centerX() - targetPx) / maxOf(1, dm.widthPixels)
+                    val dy = (b.centerY() - targetPy) / maxOf(1, dm.heightPixels)
+                    val dist = kotlin.math.sqrt(dx * dx + dy * dy)
+                    if (dist < 0.35f) score += (350 - dist * 1000).toInt()
+                }
+                if (selector.clickable && target.isClickable) score += 150
+                if (selector.editable && target.isEditable) score += 200
+                if (selector.depth >= 0 && depth == selector.depth) score += 120
+                if (selector.indexInParent >= 0 && meta.first == selector.indexInParent) score += 120
+                if (selector.parentSummary.isNotBlank() && meta.second.isNotBlank() && (meta.second.contains(selector.parentSummary.take(24)) || selector.parentSummary.contains(meta.second.take(24)))) score += 200
+                if (target.isEnabled) score += 30
+                if (score > bestScore) {
+                    bestScore = score
+                    best = target
+                }
+            }
+            val parentSummary = "${node.className ?: ""}:${node.viewIdResourceName ?: ""}:${nodeText(node).take(24)}"
+            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(Triple(it, depth + 1, i to parentSummary)) }
+        }
+        return if (bestScore >= 400) best else null
+    }
+
+    private fun nodeAtPoint(root: AccessibilityNodeInfo, x: Float, y: Float): NodeSignature? {
+        val dm = resources.displayMetrics
+        val px = (x * dm.widthPixels).toInt()
+        val py = (y * dm.heightPixels).toInt()
+        val queue = ArrayDeque<Triple<AccessibilityNodeInfo, Int, Pair<Int, String>>>()
+        queue.add(Triple(root, 0, -1 to ""))
+        var best: NodeSignature? = null
+        var bestArea = Long.MAX_VALUE
+        var bestScore = Int.MIN_VALUE
+        while (queue.isNotEmpty()) {
+            val (node, depth, meta) = queue.removeFirst()
+            val b = nodeBounds(node)
+            if (b.contains(px, py) && b.width() > 0 && b.height() > 0 && node.isVisibleToUser) {
+                val target = if (node.isEditable) node else clickableAncestor(node) ?: node
+                val tb = nodeBounds(target)
+                val area = tb.width().toLong() * tb.height().toLong()
+                var score = 0
+                if (target.isEditable) score += 500
+                if (target.isClickable) score += 400
+                if (nodeText(target).isNotBlank()) score += 100
+                if (score > bestScore || (score == bestScore && area < bestArea)) {
+                    bestScore = score
+                    bestArea = area
+                    best = nodeSignature(target, depth, meta.first, meta.second).copy(x = x.coerceIn(0f, 1f), y = y.coerceIn(0f, 1f))
+                }
+            }
+            val parentSummary = "${node.className ?: ""}:${node.viewIdResourceName ?: ""}:${nodeText(node).take(24)}"
+            for (i in 0 until node.childCount) node.getChild(i)?.let { queue.add(Triple(it, depth + 1, i to parentSummary)) }
+        }
+        return best
+    }
+
+    private fun waitUntilStable(timeoutMs: Long, intervalMs: Long = 250L, condition: () -> Boolean, onDone: (Boolean) -> Unit) {
+        val start = System.currentTimeMillis()
+        var stableCount = 0
+        fun poll() {
+            val ok = try { condition() } catch (_: Exception) { false }
+            stableCount = if (ok) stableCount + 1 else 0
+            if (stableCount >= 2) {
+                onDone(true)
+                return
+            }
+            if (System.currentTimeMillis() - start >= timeoutMs) {
+                onDone(false)
+                return
+            }
+            handler.postDelayed({ poll() }, intervalMs)
+        }
+        poll()
     }
 
     private fun captureWindowSnapshot(topic: String = "", probe: String = ""): WindowSnapshot {
@@ -1092,7 +1237,10 @@ class AutomationService : AccessibilityService() {
     private fun findNodeBySignature(root: AccessibilityNodeInfo, signatureText: String, targetX: Float? = null, targetY: Float? = null): AccessibilityNodeInfo? {
         if (signatureText.isBlank() || signatureText.contains("无节点签名")) return null
         val viewId = Regex("viewId=([^\\s]+)").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-        val label = Regex("text=(.*?) class=").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val label = Regex("text=(.*?) desc=").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty().ifBlank {
+            Regex("text=(.*?) class=").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        }
+        val descLabel = Regex("desc=(.*?) class=").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         val className = Regex("class=([^\\s]+)").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         val boundsText = Regex("bounds=([^\\s]+)").find(signatureText)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         val savedBounds = boundsText.split(",").mapNotNull { it.toIntOrNull() }.takeIf { it.size == 4 }?.let { Rect(it[0], it[1], it[2], it[3]) }
@@ -1117,6 +1265,11 @@ class AutomationService : AccessibilityService() {
                 if (label.isNotBlank()) {
                     if (text.trim() == label || targetText.trim() == label) score += 700
                     else if (text.contains(label) || targetText.contains(label)) score += 450
+                }
+                if (descLabel.isNotBlank()) {
+                    val nodeDesc = node.contentDescription?.toString()?.trim() ?: ""
+                    if (nodeDesc == descLabel) score += 700
+                    else if (nodeDesc.contains(descLabel)) score += 450
                 }
                 if (className.isNotBlank() && (node.className?.toString() == className || target.className?.toString() == className)) score += 120
                 if (savedBounds != null && b == savedBounds) score += 900
@@ -2041,7 +2194,19 @@ class AutomationService : AccessibilityService() {
         Toast.makeText(this, "记忆标点 #$number 已截取，等待真实触发验证", Toast.LENGTH_SHORT).show()
         TaskStore.appendLog(this, memoryCaptureFeedback)
         val token = ++memoryPendingToken
-        handler.postDelayed({ verifyPendingMemoryMarker(token) }, 900L)
+        handler.postDelayed({ waitForPendingTrigger(token) }, 300L)
+    }
+
+    private fun waitForPendingTrigger(token: Int) {
+        val pending = memoryPendingMarker ?: return
+        if (token != memoryPendingToken || !memoryActive) return
+        waitUntilStable(6000L) {
+            val current = memoryPendingMarker ?: return@waitUntilStable false
+            if (token != memoryPendingToken || !memoryActive) return@waitUntilStable false
+            val after = captureMemorySnapshot()
+            val inferred = inferMemoryStep(current.before, after, current.tappedNode, current.markerNumber)
+            memoryTriggerVerification(current.before, after, inferred).first
+        } { verifyPendingMemoryMarker(token, true) }
     }
 
     private fun verifyPendingMemoryMarker(token: Int, recheck: Boolean = false) {
@@ -2427,6 +2592,14 @@ class AutomationService : AccessibilityService() {
             expectedTransition = PointStore.expectedTransitionForMemory(actionType, role),
             confidence = confidence,
             confirmed = false,
+            selectorText = sig?.text ?: "",
+            selectorDesc = sig?.description ?: "",
+            selectorViewId = sig?.viewId ?: "",
+            selectorClass = sig?.className ?: "",
+            selectorDepth = sig?.depth ?: -1,
+            selectorIndex = sig?.indexInParent ?: -1,
+            selectorParent = sig?.parentSummary ?: "",
+            afterSelector = after.signatures.firstOrNull { it.focused || it.editable }?.summary() ?: "",
             createdAt = System.currentTimeMillis(),
             updatedAt = System.currentTimeMillis()
         )
@@ -2906,6 +3079,7 @@ class AutomationService : AccessibilityService() {
         ))
         panel.addView(row(
             btn("开始记忆") { startMemoryInternal(memoryPanelPlatform, memoryPanelContext) },
+            btn("放点采集") { showPointPlacement(memoryPanelPlatform, memoryPanelContext) },
             btn("停止记忆") { stopMemoryInternal(true) },
             btn("查看记忆") { showMemoryPanel(memoryPanelPlatform, memoryPanelContext) },
             btn("清除记忆") {
@@ -2993,6 +3167,98 @@ class AutomationService : AccessibilityService() {
         showMemoryPanel(memoryReplayPlatform, memoryReplayContext)
     }
 
+    private fun showPointPlacement(platform: String, context: String) {
+        removeIntervention()
+        val wm = getSystemService(WindowManager::class.java) ?: return
+        val dm = resources.displayMetrics
+        val markerSize = 84
+        var markerX = (dm.widthPixels / 2 - markerSize / 2).coerceAtLeast(0)
+        var markerY = (dm.heightPixels / 2 - markerSize / 2).coerceAtLeast(0)
+        val marker = TextView(this).apply {
+            text = "点"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.argb(220, 220, 38, 38))
+        }
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        marker.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    startX = markerX
+                    startY = markerY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    markerX = (startX + (event.rawX - downX).toInt()).coerceIn(0, maxOf(0, dm.widthPixels - markerSize))
+                    markerY = (startY + (event.rawY - downY).toInt()).coerceIn(0, maxOf(0, dm.heightPixels - markerSize))
+                    val lp = view.layoutParams as? FrameLayout.LayoutParams
+                    if (lp != null) {
+                        lp.leftMargin = markerX
+                        lp.topMargin = markerY
+                        view.layoutParams = lp
+                    }
+                    true
+                }
+                else -> true
+            }
+        }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.argb(242, 15, 23, 42))
+            setPadding(16, 12, 16, 12)
+        }
+        fun barBtn(text: String, action: () -> Unit): Button {
+            return Button(this).apply {
+                this.text = text
+                setOnClickListener { action() }
+            }
+        }
+        bar.addView(barBtn("采集此点") {
+            val cx = (markerX + markerSize / 2f) / maxOf(1, dm.widthPixels)
+            val cy = (markerY + markerSize / 2f) / maxOf(1, dm.heightPixels)
+            val root = rootInActiveWindow
+            val sig = if (root != null) nodeAtPoint(root, cx, cy) else null
+            val tapped = sig ?: NodeSignature("", "", "", "", cx, cy, "", false, false, false)
+            removeIntervention()
+            startMemoryInternal(platform, context)
+            val before = captureMemorySnapshot()
+            beginMemoryMarker(tapped, "放点采集", before)
+            tapAtFraction(cx, cy, "放点采集试触发") {}
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(barBtn("取消") { showMemoryPanel(platform, context) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val container = FrameLayout(this).apply {
+            addView(marker, FrameLayout.LayoutParams(markerSize, markerSize, Gravity.TOP or Gravity.START).apply {
+                leftMargin = markerX
+                topMargin = markerY
+            })
+            addView(bar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        }
+        try {
+            wm.addView(container, WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT
+            ))
+            interventionRoot = container
+            overlayMode = "pointPlacement"
+            overlayReady = true
+            overlayStatus = "放点采集：拖动红色点到目标位置，点采集此点后软件会找点下控件并试触发。"
+            TaskStore.appendLog(this, overlayStatus)
+            Toast.makeText(this, "拖动红色点到目标位置，再点采集此点", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            overlayReady = false
+            overlayStatus = "放点采集添加失败：${e.javaClass.simpleName}: ${e.message}"
+            TaskStore.appendLog(this, overlayStatus)
+        }
+    }
+
     private fun runMemoryRecognitionSelfTest(platform: String, context: String) {
         val gate = gateFailureReason()
         if (gate != null) {
@@ -3027,8 +3293,9 @@ class AutomationService : AccessibilityService() {
         val lines = mutableListOf<String>()
         steps.forEach { step ->
             val validCoord = step.x in 0f..1f && step.y in 0f..1f
-            val signatureNode = findNodeBySignature(root, step.nodeSignature, step.x, step.y)
-            val roleNode = if (signatureNode == null) findRoleNode(root, step.role, info.label) else null
+            val selectorNode = findNodeBySelector(root, selectorFromStep(step), step.x, step.y)
+            val signatureNode = if (selectorNode == null) findNodeBySignature(root, step.nodeSignature, step.x, step.y) else null
+            val roleNode = if (selectorNode == null && signatureNode == null) findRoleNode(root, step.role, info.label) else null
             val px = step.x * dm.widthPixels
             val py = step.y * dm.heightPixels
             val coordNode = snapshot.signatures.firstOrNull { sig ->
@@ -3036,6 +3303,7 @@ class AutomationService : AccessibilityService() {
                 parts.size == 4 && px >= parts[0] && px <= parts[2] && py >= parts[1] && py <= parts[3]
             }
             val method = when {
+                selectorNode != null -> "选择器匹配"
                 signatureNode != null -> "签名匹配"
                 roleNode != null -> "角色匹配"
                 coordNode != null -> "坐标命中节点"
@@ -3225,10 +3493,12 @@ class AutomationService : AccessibilityService() {
             memoryFailure("MEMORY_WRONG_FOREGROUND", step, "拿不到当前窗口。", "请打开 $memoryReplayPlatform 后重试。")
             return
         }
-        val signatureNode = findNodeBySignature(root, step.nodeSignature, step.x, step.y)
-        val roleNode = if (signatureNode == null) findRoleNode(root, step.role, memoryReplayPlatform) else null
-        val node = signatureNode ?: roleNode
+        val selectorNode = findNodeBySelector(root, selectorFromStep(step), step.x, step.y)
+        val signatureNode = if (selectorNode == null) findNodeBySignature(root, step.nodeSignature, step.x, step.y) else null
+        val roleNode = if (selectorNode == null && signatureNode == null) findRoleNode(root, step.role, memoryReplayPlatform) else null
+        val node = selectorNode ?: signatureNode ?: roleNode
         val matchInfo = when {
+            selectorNode != null -> "选择器匹配=${nodeSignature(selectorNode).summary()}"
             signatureNode != null -> "签名匹配=${nodeSignature(signatureNode).summary()}"
             roleNode != null -> "角色匹配=${nodeSignature(roleNode).summary()}"
             else -> "节点匹配=无，使用记忆坐标"
@@ -3261,27 +3531,23 @@ class AutomationService : AccessibilityService() {
             }
         }
         fun verifyAfter(gestureOk: Boolean, method: String, allowNodeRetry: Boolean, allowRecheck: Boolean) {
-            handler.postDelayed({
-                if (!memoryReplayRunning) return@postDelayed
+            if (!gestureOk) {
+                if (allowNodeRetry) tryNodeRetry() else failMemoryTap(gestureOk, method)
+                return
+            }
+            var lastAfter: WindowSnapshot? = null
+            val timeout = if (step.role == PointStore.ROLE_SEND || step.role == PointStore.ROLE_PUBLISH_SUBMIT) 7000L else 5000L
+            waitUntilStable(timeout) {
+                if (!memoryReplayRunning) return@waitUntilStable false
                 val after = captureMemorySnapshot()
-                val transitionOk = gestureOk && verifyMemoryTransition(step, before, after, memoryConfiguredTextForReplay())
-                TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 回放验证：方法=$method 手势完成=$gestureOk 转换验证=$transitionOk $matchInfo before=${snapshotSummary(before)} after=${snapshotSummary(after)}")
-                if (transitionOk) {
-                    advanceMemoryReplay()
-                } else if (gestureOk && allowRecheck && after.signature != before.signature) {
-                    handler.postDelayed({
-                        if (!memoryReplayRunning) return@postDelayed
-                        val rechecked = captureMemorySnapshot()
-                        val recheckOk = verifyMemoryTransition(step, before, rechecked, memoryConfiguredTextForReplay())
-                        TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 转换复检：方法=$method 转换验证=$recheckOk after=${snapshotSummary(rechecked)}")
-                        if (recheckOk) advanceMemoryReplay() else if (allowNodeRetry) tryNodeRetry() else failMemoryTap(gestureOk, method)
-                    }, 800L)
-                } else if (allowNodeRetry) {
-                    tryNodeRetry()
-                } else {
-                    failMemoryTap(gestureOk, method)
-                }
-            }, if (step.role == PointStore.ROLE_SEND || step.role == PointStore.ROLE_PUBLISH_SUBMIT) 1800L else 1400L)
+                lastAfter = after
+                verifyMemoryTransition(step, before, after, memoryConfiguredTextForReplay())
+            } { transitionOk ->
+                if (!memoryReplayRunning) return@waitUntilStable
+                val after = lastAfter ?: captureMemorySnapshot()
+                TaskStore.appendLog(this, "记忆标点 #${step.markerNumber} 回放验证：方法=$method 手势完成=$gestureOk 等待引擎转换验证=$transitionOk $matchInfo before=${snapshotSummary(before)} after=${snapshotSummary(after)}")
+                if (transitionOk) advanceMemoryReplay() else if (allowNodeRetry) tryNodeRetry() else failMemoryTap(gestureOk, method)
+            }
         }
         verifyAfterRef = { gestureOk, method, allowNodeRetry, allowRecheck -> verifyAfter(gestureOk, method, allowNodeRetry, allowRecheck) }
         tapAtFraction(step.x, step.y, "记忆标点 #${step.markerNumber}") { ok -> verifyAfter(ok, "记忆坐标真实触碰", allowNodeRetry = true, allowRecheck = true) }

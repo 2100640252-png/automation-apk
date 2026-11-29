@@ -110,6 +110,14 @@ object PointStore {
         val expectedTransition: String,
         val confidence: Int,
         val confirmed: Boolean,
+        val selectorText: String = "",
+        val selectorDesc: String = "",
+        val selectorViewId: String = "",
+        val selectorClass: String = "",
+        val selectorDepth: Int = -1,
+        val selectorIndex: Int = -1,
+        val selectorParent: String = "",
+        val afterSelector: String = "",
         val createdAt: Long = System.currentTimeMillis(),
         val updatedAt: Long = System.currentTimeMillis()
     )
@@ -425,6 +433,14 @@ object PointStore {
         o.put("expectedTransition", step.expectedTransition.ifBlank { expectedTransitionForMemory(step.actionType, step.role) })
         o.put("confidence", step.confidence.coerceIn(0, 100))
         o.put("confirmed", step.confirmed)
+        o.put("selectorText", step.selectorText)
+        o.put("selectorDesc", step.selectorDesc)
+        o.put("selectorViewId", step.selectorViewId)
+        o.put("selectorClass", step.selectorClass)
+        o.put("selectorDepth", step.selectorDepth)
+        o.put("selectorIndex", step.selectorIndex)
+        o.put("selectorParent", step.selectorParent)
+        o.put("afterSelector", step.afterSelector)
         o.put("createdAt", step.createdAt)
         o.put("updatedAt", step.updatedAt)
         return o
@@ -454,6 +470,14 @@ object PointStore {
             expectedTransition = o.optString("expectedTransition", expectedTransitionForMemory(actionType, role)),
             confidence = o.optInt("confidence", 40).coerceIn(0, 100),
             confirmed = o.optBoolean("confirmed", false),
+            selectorText = o.optString("selectorText", ""),
+            selectorDesc = o.optString("selectorDesc", ""),
+            selectorViewId = o.optString("selectorViewId", ""),
+            selectorClass = o.optString("selectorClass", ""),
+            selectorDepth = o.optInt("selectorDepth", -1),
+            selectorIndex = o.optInt("selectorIndex", -1),
+            selectorParent = o.optString("selectorParent", ""),
+            afterSelector = o.optString("afterSelector", ""),
             createdAt = o.optLong("createdAt", 0L),
             updatedAt = o.optLong("updatedAt", o.optLong("createdAt", 0L))
         )
