@@ -946,8 +946,7 @@ class AutomationService : AccessibilityService() {
         mainHandler.post {
             val count = CoordStore.loadSteps(this, currentCategory, currentPlatform).size
             val folder = CoordStore.selectedFolder(this, currentCategory, currentPlatform)
-            panelStatus?.text = "$statusLine
-${CoordStore.scopeLabel(currentCategory, currentPlatform)}/${folder.name} 点位：$count 个，循环 ${folder.repeatCount} 次"
+            panelStatus?.text = "$statusLine\n${CoordStore.scopeLabel(currentCategory, currentPlatform)}/${folder.name} 点位：$count 个，循环 ${folder.repeatCount} 次"
             categoryButton?.text = currentCategory.label
             platformButton?.text = currentPlatform
             recordButton?.text = if (recordingCategory == null) "开始标记" else "停止标记"

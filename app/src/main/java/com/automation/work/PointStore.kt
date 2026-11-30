@@ -483,8 +483,7 @@ object CoordStore {
     fun appendLog(context: Context, line: String) {
         val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         val old = prefs(context).getString(KEY_LOG, "") ?: ""
-        val next = (old + "
-[$time] $line").takeLast(MAX_LOG_CHARS)
+        val next = (old + "\n[$time] $line").takeLast(MAX_LOG_CHARS)
         prefs(context).edit().putString(KEY_LOG, next).apply()
     }
 
