@@ -250,9 +250,9 @@ private fun SmallAction(label: String, onClick: () -> Unit) {
 @Composable
 private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int, bump: () -> Unit) {
     var platform by remember(category) { mutableStateOf(CoordStore.platform(context, category)) }
-    var text by remember(category) { mutableStateOf(CoordStore.text(context, category)) }
-    var links by remember(category) { mutableStateOf(CoordStore.links(context, category)) }
-    var steps by remember(category, refresh) { mutableStateOf(CoordStore.loadSteps(context, category)) }
+    var text by remember(category, platform) { mutableStateOf(CoordStore.text(context, category, platform)) }
+    var links by remember(category, platform) { mutableStateOf(CoordStore.links(context, category, platform)) }
+    var steps by remember(category, platform, refresh) { mutableStateOf(CoordStore.loadSteps(context, category, platform)) }
 
     Text("${category.label}窗口", color = MainText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
     Spacer(Modifier.height(6.dp))
@@ -280,7 +280,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
         value = text,
         onValueChange = {
             text = it
-            CoordStore.setText(context, category, it)
+            CoordStore.setText(context, category, it, platform)
         },
         label = { Text(category.textLabel) },
         modifier = Modifier.fillMaxWidth()
@@ -298,7 +298,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
                     next[index] = newValue
                     val trimmed = next.dropLastWhile { it.isBlank() }.toMutableList()
                     links = trimmed
-                    CoordStore.setLinks(context, category, trimmed)
+                    CoordStore.setLinks(context, category, trimmed, platform)
                 },
                 label = { Text("链接 ${index + 1}") },
                 modifier = Modifier.fillMaxWidth()
@@ -311,7 +311,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
         SmallAction("打开平台") { launchPlatform(context, platform) }
         if (category != CoordCategory.PUBLISH) {
             SmallAction("打开当前链接") {
-                val link = links.firstOrNull { it.isNotBlank() } ?: ""
+                val link = CoordStore.currentLink(context, category, platform).orEmpty()
                 if (link.isBlank()) {
                     Toast.makeText(context, "先填链接", Toast.LENGTH_SHORT).show()
                 } else {
@@ -330,7 +330,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
             if (service == null) {
                 Toast.makeText(context, "先开无障碍", Toast.LENGTH_SHORT).show()
             } else {
-                service.startRecording(category)
+                service.startRecording(category, platform)
                 Toast.makeText(context, "全屏监控已开：滑动点击会被记录并模拟", Toast.LENGTH_LONG).show()
                 launchPlatform(context, platform)
             }
@@ -340,16 +340,16 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
             if (service == null) {
                 Toast.makeText(context, "先开无障碍", Toast.LENGTH_SHORT).show()
             } else {
-                service.executeCategory(category)
+                service.executeCategory(category, platform)
             }
         }
         SmallAction("停止") { AutomationService.instance?.stopExecution() }
     }
     Spacer(Modifier.height(10.dp))
-    var folders by remember(category, refresh) { mutableStateOf(CoordStore.folders(context, category)) }
-    var selectedFolderId by remember(category, refresh) { mutableStateOf(CoordStore.selectedFolderId(context, category)) }
+    var folders by remember(category, platform, refresh) { mutableStateOf(CoordStore.folders(context, category, platform)) }
+    var selectedFolderId by remember(category, platform, refresh) { mutableStateOf(CoordStore.selectedFolderId(context, category, platform)) }
     val selectedFolder = folders.firstOrNull { it.id == selectedFolderId } ?: folders.first()
-    Text("脚本夹", color = MainText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+    Text("脚本夹（${CoordStore.scopeLabel(category, platform)}）", color = MainText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
     Row(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -358,7 +358,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
             Button(
                 onClick = {
                     selectedFolderId = folder.id
-                    CoordStore.setSelectedFolderId(context, category, folder.id)
+                    CoordStore.setSelectedFolderId(context, category, folder.id, platform)
                     steps = CoordStore.loadFolderSteps(context, folder.id)
                 },
                 colors = ButtonDefaults.buttonColors(
@@ -378,21 +378,21 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
             modifier = Modifier.weight(1f)
         )
         TextButton(onClick = {
-            CoordStore.renameFolder(context, category, selectedFolderId, folderNameDraft)
-            folders = CoordStore.folders(context, category)
+            CoordStore.renameFolder(context, category, selectedFolderId, folderNameDraft, platform)
+            folders = CoordStore.folders(context, category, platform)
         }) { Text("重命名", fontSize = 12.sp) }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         SmallAction("新建脚本夹") {
-            val folder = CoordStore.createFolder(context, category, "")
-            folders = CoordStore.folders(context, category)
+            val folder = CoordStore.createFolder(context, category, "", platform)
+            folders = CoordStore.folders(context, category, platform)
             selectedFolderId = folder.id
             steps = CoordStore.loadFolderSteps(context, folder.id)
         }
         SmallAction("删除脚本夹") {
-            CoordStore.deleteFolder(context, category, selectedFolderId)
-            folders = CoordStore.folders(context, category)
-            selectedFolderId = CoordStore.selectedFolderId(context, category)
+            CoordStore.deleteFolder(context, category, selectedFolderId, platform)
+            folders = CoordStore.folders(context, category, platform)
+            selectedFolderId = CoordStore.selectedFolderId(context, category, platform)
             steps = CoordStore.loadFolderSteps(context, selectedFolderId)
         }
         SmallAction("粘贴动作") {
@@ -404,12 +404,12 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("循环次数：${selectedFolder.repeatCount}", color = MainText, fontSize = 13.sp)
         SmallAction("-") {
-            CoordStore.setFolderRepeat(context, category, selectedFolderId, selectedFolder.repeatCount - 1)
-            folders = CoordStore.folders(context, category)
+            CoordStore.setFolderRepeat(context, category, selectedFolderId, selectedFolder.repeatCount - 1, platform)
+            folders = CoordStore.folders(context, category, platform)
         }
         SmallAction("+") {
-            CoordStore.setFolderRepeat(context, category, selectedFolderId, selectedFolder.repeatCount + 1)
-            folders = CoordStore.folders(context, category)
+            CoordStore.setFolderRepeat(context, category, selectedFolderId, selectedFolder.repeatCount + 1, platform)
+            folders = CoordStore.folders(context, category, platform)
         }
     }
     Spacer(Modifier.height(6.dp))
@@ -432,7 +432,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
                         val next = steps.toMutableList()
                         val current = next.removeAt(index)
                         next.add(index, current.copy(name = "点${index + 1}"))
-                        CoordStore.saveSteps(context, category, next)
+                        CoordStore.saveSteps(context, category, next, platform)
                         steps = next
                     }) { Text("恢复默认名", fontSize = 12.sp) }
                     TextButton(onClick = {
@@ -441,7 +441,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
                             val tmp = next[index - 1]
                             next[index - 1] = next[index]
                             next[index] = tmp
-                            CoordStore.saveSteps(context, category, next)
+                            CoordStore.saveSteps(context, category, next, platform)
                             steps = next
                         }
                     }) { Text("上移", fontSize = 12.sp) }
@@ -451,7 +451,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
                             val tmp = next[index + 1]
                             next[index + 1] = next[index]
                             next[index] = tmp
-                            CoordStore.saveSteps(context, category, next)
+                            CoordStore.saveSteps(context, category, next, platform)
                             steps = next
                         }
                     }) { Text("下移", fontSize = 12.sp) }
@@ -462,7 +462,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
                     TextButton(onClick = {
                         val next = steps.toMutableList()
                         next.removeAt(index)
-                        CoordStore.saveSteps(context, category, next)
+                        CoordStore.saveSteps(context, category, next, platform)
                         steps = next
                     }) { Text("删除", fontSize = 12.sp) }
                 }
@@ -477,7 +477,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
                     TextButton(onClick = {
                         val next = steps.toMutableList()
                         next[index] = step.copy(name = nameDraft.ifBlank { step.name })
-                        CoordStore.saveSteps(context, category, next)
+                        CoordStore.saveSteps(context, category, next, platform)
                         steps = next
                         bump()
                     }) { Text("保存名", fontSize = 12.sp) }
@@ -490,22 +490,24 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
         SmallAction("加输入文字步") {
             CoordStore.addStep(
                 context, category,
-                CoordStep(CoordStore.newId(), CoordStore.nextDefaultName(context, category), StepAction.INPUT)
+                CoordStep(CoordStore.newId(), CoordStore.nextDefaultName(context, category, platform), StepAction.INPUT),
+                platform
             )
-            steps = CoordStore.loadSteps(context, category)
+            steps = CoordStore.loadSteps(context, category, platform)
         }
         SmallAction("加等待步") {
             CoordStore.addStep(
                 context, category,
                 CoordStep(
-                    CoordStore.newId(), CoordStore.nextDefaultName(context, category),
+                    CoordStore.newId(), CoordStore.nextDefaultName(context, category, platform),
                     StepAction.WAIT, durationMs = 1000L
-                )
+                ),
+                platform
             )
-            steps = CoordStore.loadSteps(context, category)
+            steps = CoordStore.loadSteps(context, category, platform)
         }
         SmallAction("清空点位") {
-            CoordStore.saveSteps(context, category, emptyList())
+            CoordStore.saveSteps(context, category, emptyList(), platform)
             steps = mutableListOf()
         }
     }
@@ -606,6 +608,20 @@ object UpdateManager {
             }
             if (file.length() <= 0L) {
                 CoordStore.appendLog(context, "更新下载失败：文件为空")
+                return false
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 26 &&
+                !context.packageManager.canRequestPackageInstalls()
+            ) {
+                CoordStore.appendLog(
+                    context,
+                    "更新安装被拦：本应用未获安装未知应用权限；下一步：在系统设置里允许本应用安装后重试下载安装"
+                )
+                val settingsIntent = Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    android.net.Uri.parse("package:" + context.packageName)
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { context.startActivity(settingsIntent) }
                 return false
             }
             val uri = androidx.core.content.FileProvider.getUriForFile(

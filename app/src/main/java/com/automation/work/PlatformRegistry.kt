@@ -128,6 +128,9 @@ object PlatformRegistry {
 
     fun packageFor(platform: String): String = find(platform)?.packageName ?: ""
 
+    fun labelForPackage(packageName: String): String? =
+        platforms.firstOrNull { it.packageName == packageName && it.supported }?.label
+
     fun isSupported(platform: String): Boolean = find(platform)?.supported == true
 
     fun unsupportedReason(platform: String): String {

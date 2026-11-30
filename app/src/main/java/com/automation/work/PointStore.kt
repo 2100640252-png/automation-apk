@@ -66,91 +66,189 @@ object CoordStore {
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    // ---------- 脚本夹 ----------
-    fun folders(context: Context, category: CoordCategory): MutableList<ScriptFolder> {
-        val raw = prefs(context).getString("folders_${category.name}", "") ?: ""
+    // ---------- 窗口 + 平台分类 ----------
+    fun canonicalPlatform(platformLabel: String): String =
+        PlatformRegistry.canonicalLabel(platformLabel)
+
+    private fun platformKey(platformLabel: String): String {
+        val canonical = canonicalPlatform(platformLabel)
+        val pkg = PlatformRegistry.packageFor(canonical)
+        return if (pkg.isNotBlank()) pkg.replace('.', '_') else canonical.replace(Regex("[^A-Za-z0-9_]"), "_")
+    }
+
+    fun scopeKey(category: CoordCategory, platformLabel: String): String =
+        "${category.name}_${platformKey(platformLabel)}"
+
+    fun scopeLabel(category: CoordCategory, platformLabel: String): String =
+        "${category.label}/${canonicalPlatform(platformLabel)}"
+
+    private fun defaultFolderId(category: CoordCategory, platformLabel: String): Long =
+        10000L + (scopeKey(category, platformLabel).hashCode() and 0x3fffffff).toLong()
+
+    private fun parseFolders(raw: String): MutableList<ScriptFolder> {
         val result = mutableListOf<ScriptFolder>()
-        if (raw.isNotBlank()) {
-            runCatching {
-                val arr = JSONArray(raw)
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    result.add(
-                        ScriptFolder(
-                            id = o.optLong("id", i.toLong()),
-                            name = o.optString("name", "脚本夹${i + 1}"),
-                            repeatCount = o.optInt("repeat", 1).coerceIn(1, 20)
-                        )
+        if (raw.isBlank()) return result
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                result.add(
+                    ScriptFolder(
+                        id = o.optLong("id", i.toLong()),
+                        name = o.optString("name", "脚本夹${i + 1}"),
+                        repeatCount = o.optInt("repeat", 1).coerceIn(1, 20)
                     )
-                }
+                )
             }
-        }
-        if (result.isEmpty()) {
-            val defaultId = 1000L + category.ordinal
-            val folder = ScriptFolder(id = defaultId, name = "默认脚本夹", repeatCount = 1)
-            result.add(folder)
-            saveFolders(context, category, result)
-            val legacy = prefs(context).getString("steps_${category.name}", "[]") ?: "[]"
-            prefs(context).edit().putString("steps_folder_$defaultId", legacy).apply()
-            setSelectedFolderId(context, category, defaultId)
         }
         return result
     }
 
-    private fun saveFolders(context: Context, category: CoordCategory, folders: List<ScriptFolder>) {
+    // ---------- 脚本夹（按窗口 + 平台分开） ----------
+    fun folders(
+        context: Context,
+        category: CoordCategory,
+        platformLabel: String = platform(context, category)
+    ): MutableList<ScriptFolder> {
+        val key = "folders_${scopeKey(category, platformLabel)}"
+        val result = parseFolders(prefs(context).getString(key, "") ?: "")
+        if (result.isNotEmpty()) return result
+
+        val canonical = canonicalPlatform(platformLabel)
+        val stored = canonicalPlatform(platform(context, category))
+        val migratedKey = "scope_migrated_${category.name}"
+        val alreadyMigrated = prefs(context).getBoolean(migratedKey, false)
+        if (!alreadyMigrated && canonical == stored) {
+            val legacyFolders = parseFolders(prefs(context).getString("folders_${category.name}", "") ?: "")
+            if (legacyFolders.isNotEmpty()) {
+                saveFolders(context, category, platformLabel, legacyFolders)
+                val legacySelected = prefs(context).getLong(
+                    "selected_folder_${category.name}",
+                    legacyFolders.first().id
+                )
+                setSelectedFolderId(
+                    context,
+                    category,
+                    if (legacyFolders.any { it.id == legacySelected }) legacySelected else legacyFolders.first().id,
+                    platformLabel
+                )
+                prefs(context).edit().putBoolean(migratedKey, true).apply()
+                return legacyFolders
+            }
+        }
+
+        val defaultId = defaultFolderId(category, platformLabel)
+        val folder = ScriptFolder(id = defaultId, name = "默认脚本夹", repeatCount = 1)
+        result.add(folder)
+        saveFolders(context, category, platformLabel, result)
+        val legacySteps = if (!alreadyMigrated && canonical == stored) {
+            prefs(context).getString("steps_${category.name}", "[]") ?: "[]"
+        } else {
+            "[]"
+        }
+        prefs(context).edit().putString("steps_folder_$defaultId", legacySteps).apply()
+        setSelectedFolderId(context, category, defaultId, platformLabel)
+        if (canonical == stored) {
+            prefs(context).edit().putBoolean(migratedKey, true).apply()
+        }
+        return result
+    }
+
+    private fun saveFolders(
+        context: Context,
+        category: CoordCategory,
+        platformLabel: String,
+        folders: List<ScriptFolder>
+    ) {
         val arr = JSONArray()
         folders.forEach { f ->
             arr.put(JSONObject().put("id", f.id).put("name", f.name).put("repeat", f.repeatCount))
         }
-        prefs(context).edit().putString("folders_${category.name}", arr.toString()).apply()
+        prefs(context).edit().putString("folders_${scopeKey(category, platformLabel)}", arr.toString()).apply()
     }
 
-    fun selectedFolderId(context: Context, category: CoordCategory): Long {
-        val id = prefs(context).getLong("selected_folder_${category.name}", 1000L + category.ordinal)
-        return if (folders(context, category).any { it.id == id }) id else folders(context, category).first().id
+    fun selectedFolderId(
+        context: Context,
+        category: CoordCategory,
+        platformLabel: String = platform(context, category)
+    ): Long {
+        val list = folders(context, category, platformLabel)
+        val id = prefs(context).getLong("selected_folder_${scopeKey(category, platformLabel)}", list.first().id)
+        return if (list.any { it.id == id }) id else list.first().id
     }
 
-    fun setSelectedFolderId(context: Context, category: CoordCategory, folderId: Long) {
-        prefs(context).edit().putLong("selected_folder_${category.name}", folderId).apply()
+    fun setSelectedFolderId(
+        context: Context,
+        category: CoordCategory,
+        folderId: Long,
+        platformLabel: String = platform(context, category)
+    ) {
+        prefs(context).edit().putLong("selected_folder_${scopeKey(category, platformLabel)}", folderId).apply()
     }
 
-    fun selectedFolder(context: Context, category: CoordCategory): ScriptFolder {
-        val id = selectedFolderId(context, category)
-        return folders(context, category).first { it.id == id }
+    fun selectedFolder(
+        context: Context,
+        category: CoordCategory,
+        platformLabel: String = platform(context, category)
+    ): ScriptFolder {
+        val id = selectedFolderId(context, category, platformLabel)
+        return folders(context, category, platformLabel).first { it.id == id }
     }
 
-    fun createFolder(context: Context, category: CoordCategory, name: String): ScriptFolder {
-        val list = folders(context, category)
+    fun createFolder(
+        context: Context,
+        category: CoordCategory,
+        name: String,
+        platformLabel: String = platform(context, category)
+    ): ScriptFolder {
+        val list = folders(context, category, platformLabel)
         val folder = ScriptFolder(id = newId(), name = name.ifBlank { "脚本夹${list.size + 1}" }, repeatCount = 1)
         list.add(folder)
-        saveFolders(context, category, list)
-        setSelectedFolderId(context, category, folder.id)
+        saveFolders(context, category, platformLabel, list)
+        setSelectedFolderId(context, category, folder.id, platformLabel)
         return folder
     }
 
-    fun renameFolder(context: Context, category: CoordCategory, folderId: Long, name: String) {
-        val list = folders(context, category).map {
+    fun renameFolder(
+        context: Context,
+        category: CoordCategory,
+        folderId: Long,
+        name: String,
+        platformLabel: String = platform(context, category)
+    ) {
+        val list = folders(context, category, platformLabel).map {
             if (it.id == folderId) it.copy(name = name.ifBlank { it.name }) else it
         }
-        saveFolders(context, category, list)
+        saveFolders(context, category, platformLabel, list)
     }
 
-    fun deleteFolder(context: Context, category: CoordCategory, folderId: Long) {
-        val list = folders(context, category)
+    fun deleteFolder(
+        context: Context,
+        category: CoordCategory,
+        folderId: Long,
+        platformLabel: String = platform(context, category)
+    ) {
+        val list = folders(context, category, platformLabel)
         if (list.size <= 1) return
         val next = list.filter { it.id != folderId }
-        saveFolders(context, category, next)
+        saveFolders(context, category, platformLabel, next)
         prefs(context).edit().remove("steps_folder_$folderId").apply()
-        if (selectedFolderId(context, category) == folderId) {
-            setSelectedFolderId(context, category, next.first().id)
+        if (selectedFolderId(context, category, platformLabel) == folderId) {
+            setSelectedFolderId(context, category, next.first().id, platformLabel)
         }
     }
 
-    fun setFolderRepeat(context: Context, category: CoordCategory, folderId: Long, repeat: Int) {
-        val list = folders(context, category).map {
+    fun setFolderRepeat(
+        context: Context,
+        category: CoordCategory,
+        folderId: Long,
+        repeat: Int,
+        platformLabel: String = platform(context, category)
+    ) {
+        val list = folders(context, category, platformLabel).map {
             if (it.id == folderId) it.copy(repeatCount = repeat.coerceIn(1, 20)) else it
         }
-        saveFolders(context, category, list)
+        saveFolders(context, category, platformLabel, list)
     }
 
     fun loadFolderSteps(context: Context, folderId: Long): MutableList<CoordStep> {
@@ -176,9 +274,13 @@ object CoordStore {
         return true
     }
 
-    // ---------- 点位（当前脚本夹） ----------
-    fun loadSteps(context: Context, category: CoordCategory): MutableList<CoordStep> {
-        return loadFolderSteps(context, selectedFolderId(context, category))
+    // ---------- 点位（当前窗口 + 平台的当前脚本夹） ----------
+    fun loadSteps(
+        context: Context,
+        category: CoordCategory,
+        platformLabel: String = platform(context, category)
+    ): MutableList<CoordStep> {
+        return loadFolderSteps(context, selectedFolderId(context, category, platformLabel))
     }
 
     private fun parseSteps(raw: String): MutableList<CoordStep> {
@@ -207,8 +309,13 @@ object CoordStore {
         return result
     }
 
-    fun saveSteps(context: Context, category: CoordCategory, steps: List<CoordStep>) {
-        saveFolderSteps(context, selectedFolderId(context, category), steps)
+    fun saveSteps(
+        context: Context,
+        category: CoordCategory,
+        steps: List<CoordStep>,
+        platformLabel: String = platform(context, category)
+    ) {
+        saveFolderSteps(context, selectedFolderId(context, category, platformLabel), steps)
     }
 
     private fun stepsToJson(steps: List<CoordStep>): String {
@@ -231,10 +338,15 @@ object CoordStore {
         return arr.toString()
     }
 
-    fun addStep(context: Context, category: CoordCategory, step: CoordStep): List<CoordStep> {
-        val steps = loadSteps(context, category)
+    fun addStep(
+        context: Context,
+        category: CoordCategory,
+        step: CoordStep,
+        platformLabel: String = platform(context, category)
+    ): List<CoordStep> {
+        val steps = loadSteps(context, category, platformLabel)
         steps.add(step)
-        saveSteps(context, category, steps)
+        saveSteps(context, category, steps, platformLabel)
         return steps
     }
 
@@ -254,29 +366,63 @@ object CoordStore {
         return arr
     }
 
-    fun nextDefaultName(context: Context, category: CoordCategory): String =
-        "点${loadSteps(context, category).size + 1}"
+    fun nextDefaultName(
+        context: Context,
+        category: CoordCategory,
+        platformLabel: String = platform(context, category)
+    ): String = "点${loadSteps(context, category, platformLabel).size + 1}"
 
     fun newId(): Long = System.nanoTime()
 
-    // ---------- 分类文字 / 平台 / 链接 ----------
-    fun text(context: Context, category: CoordCategory): String =
-        prefs(context).getString("text_${category.name}", "") ?: ""
+    // ---------- 分类文字 / 平台 / 链接（文字和链接也按窗口 + 平台分开） ----------
+    fun text(
+        context: Context,
+        category: CoordCategory,
+        platformLabel: String = platform(context, category)
+    ): String {
+        val key = "text_${scopeKey(category, platformLabel)}"
+        if (!prefs(context).contains(key) &&
+            canonicalPlatform(platformLabel) == canonicalPlatform(platform(context, category))
+        ) {
+            val legacy = prefs(context).getString("text_${category.name}", "") ?: ""
+            prefs(context).edit().putString(key, legacy).apply()
+            return legacy
+        }
+        return prefs(context).getString(key, "") ?: ""
+    }
 
-    fun setText(context: Context, category: CoordCategory, value: String) {
-        prefs(context).edit().putString("text_${category.name}", value).apply()
+    fun setText(
+        context: Context,
+        category: CoordCategory,
+        value: String,
+        platformLabel: String = platform(context, category)
+    ) {
+        prefs(context).edit().putString("text_${scopeKey(category, platformLabel)}", value).apply()
     }
 
     fun platform(context: Context, category: CoordCategory): String =
         prefs(context).getString("platform_${category.name}", "抖音") ?: "抖音"
 
     fun setPlatform(context: Context, category: CoordCategory, value: String) {
-        prefs(context).edit().putString("platform_${category.name}", value).apply()
+        prefs(context).edit().putString("platform_${category.name}", canonicalPlatform(value)).apply()
     }
 
     /** 顺序链接：填了前一个才出现下一个，下一个空着就结束，不固定条数。 */
-    fun links(context: Context, category: CoordCategory): MutableList<String> {
-        val raw = prefs(context).getString("links_${category.name}", "[]") ?: "[]"
+    fun links(
+        context: Context,
+        category: CoordCategory,
+        platformLabel: String = platform(context, category)
+    ): MutableList<String> {
+        val key = "links_${scopeKey(category, platformLabel)}"
+        val raw = if (!prefs(context).contains(key) &&
+            canonicalPlatform(platformLabel) == canonicalPlatform(platform(context, category))
+        ) {
+            val legacy = prefs(context).getString("links_${category.name}", "[]") ?: "[]"
+            prefs(context).edit().putString(key, legacy).apply()
+            legacy
+        } else {
+            prefs(context).getString(key, "[]") ?: "[]"
+        }
         val result = mutableListOf<String>()
         runCatching {
             val arr = JSONArray(raw)
@@ -285,24 +431,60 @@ object CoordStore {
         return result
     }
 
-    fun setLinks(context: Context, category: CoordCategory, links: List<String>) {
+    fun setLinks(
+        context: Context,
+        category: CoordCategory,
+        links: List<String>,
+        platformLabel: String = platform(context, category)
+    ) {
         val arr = JSONArray()
         links.forEach { arr.put(it) }
-        prefs(context).edit().putString("links_${category.name}", arr.toString()).apply()
+        prefs(context).edit().putString("links_${scopeKey(category, platformLabel)}", arr.toString()).apply()
     }
 
-    fun currentLinkIndex(context: Context, category: CoordCategory): Int =
-        prefs(context).getInt("link_index_${category.name}", 0)
+    fun currentLinkIndex(
+        context: Context,
+        category: CoordCategory,
+        platformLabel: String = platform(context, category)
+    ): Int {
+        val key = "link_index_${scopeKey(category, platformLabel)}"
+        if (!prefs(context).contains(key) &&
+            canonicalPlatform(platformLabel) == canonicalPlatform(platform(context, category))
+        ) {
+            val legacy = prefs(context).getInt("link_index_${category.name}", 0)
+            prefs(context).edit().putInt(key, legacy).apply()
+            return legacy
+        }
+        return prefs(context).getInt(key, 0)
+    }
 
-    fun setCurrentLinkIndex(context: Context, category: CoordCategory, index: Int) {
-        prefs(context).edit().putInt("link_index_${category.name}", index).apply()
+    fun setCurrentLinkIndex(
+        context: Context,
+        category: CoordCategory,
+        index: Int,
+        platformLabel: String = platform(context, category)
+    ) {
+        prefs(context).edit().putInt("link_index_${scopeKey(category, platformLabel)}", index).apply()
+    }
+
+    fun currentLink(
+        context: Context,
+        category: CoordCategory,
+        platformLabel: String = platform(context, category)
+    ): String? {
+        val list = links(context, category, platformLabel)
+        if (list.isEmpty()) return null
+        val index = currentLinkIndex(context, category, platformLabel).coerceIn(0, list.lastIndex)
+        return list.getOrNull(index)?.takeIf { it.isNotBlank() }
+            ?: list.firstOrNull { it.isNotBlank() }
     }
 
     // ---------- 日志 ----------
     fun appendLog(context: Context, line: String) {
         val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         val old = prefs(context).getString(KEY_LOG, "") ?: ""
-        val next = (old + "\n[$time] $line").takeLast(MAX_LOG_CHARS)
+        val next = (old + "
+[$time] $line").takeLast(MAX_LOG_CHARS)
         prefs(context).edit().putString(KEY_LOG, next).apply()
     }
 

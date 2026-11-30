@@ -4,6 +4,8 @@
     <!-- 链接解析需要联网跟随公开跳转；不登录、不读密码。 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 软件内更新下载后打开安装器需要此权限；缺失时系统会拦截安装。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <queries>
         <package android:name="com.ss.android.ugc.aweme" />

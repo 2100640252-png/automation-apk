@@ -75,6 +75,27 @@ class CoordEngineTest {
     }
 
     @Test
+    fun platformScopes_isolatedWithinCategory() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        CoordStore.setPlatform(context, CoordCategory.COMMENT, "抖音")
+        CoordStore.saveSteps(context, CoordCategory.COMMENT, emptyList(), "抖音")
+        CoordStore.saveSteps(context, CoordCategory.COMMENT, emptyList(), "快手")
+        val step = CoordStep(
+            id = 11L, name = "点1", action = StepAction.TAP,
+            xFrac = 0.91f, yFrac = 0.62f
+        )
+        CoordStore.addStep(context, CoordCategory.COMMENT, step, "抖音")
+        assertEquals(1, CoordStore.loadSteps(context, CoordCategory.COMMENT, "抖音").size)
+        assertTrue(CoordStore.loadSteps(context, CoordCategory.COMMENT, "快手").isEmpty())
+        val douyinFolder = CoordStore.createFolder(context, CoordCategory.COMMENT, "抖音夹", "抖音")
+        val kuaishouFolder = CoordStore.createFolder(context, CoordCategory.COMMENT, "快手夹", "快手")
+        assertTrue(CoordStore.folders(context, CoordCategory.COMMENT, "抖音").any { it.id == douyinFolder.id })
+        assertTrue(CoordStore.folders(context, CoordCategory.COMMENT, "快手").any { it.id == kuaishouFolder.id })
+        assertTrue(CoordStore.folders(context, CoordCategory.COMMENT, "快手").none { it.id == douyinFolder.id })
+        CoordStore.setPlatform(context, CoordCategory.COMMENT, "抖音")
+    }
+
+    @Test
     fun platformRegistry_routesDouyin() {
         assertEquals("com.ss.android.ugc.aweme", PlatformRegistry.packageFor("抖音"))
         assertEquals("com.smile.gifmaker", PlatformRegistry.packageFor("快手"))

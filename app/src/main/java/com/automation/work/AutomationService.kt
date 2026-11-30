@@ -68,6 +68,7 @@ class AutomationService : AccessibilityService() {
     private var panelStatus: TextView? = null
     private var recordButton: Button? = null
     private var categoryButton: Button? = null
+    private var platformButton: Button? = null
 
     private var markerView: View? = null
     private var markerParams: WindowManager.LayoutParams? = null
@@ -96,8 +97,38 @@ class AutomationService : AccessibilityService() {
     }
 
     private var currentCategory: CoordCategory = CoordCategory.COMMENT
+    private var currentPlatform: String = "抖音"
+    private var recordingPlatform: String? = null
+    private var executionPlatform: String = ""
+    private var executionExpectedPackage: String = ""
     private var lastForegroundPackage: String = ""
     private var executionCancelled = false
+
+    private fun currentForegroundPackage(): String {
+        val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull().orEmpty()
+        return if (rootPkg.isNotBlank()) rootPkg else lastForegroundPackage
+    }
+
+    private fun platformFromForeground(): String? =
+        PlatformRegistry.labelForPackage(currentForegroundPackage())
+
+    private fun resolvePlatform(category: CoordCategory, requested: String?): String {
+        val clean = requested?.trim().orEmpty()
+        return if (clean.isNotBlank()) {
+            CoordStore.canonicalPlatform(clean)
+        } else {
+            platformFromForeground() ?: CoordStore.platform(this, category)
+        }
+    }
+
+    private fun isTransientForegroundPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return pkg == "com.android.systemui" ||
+            lower.contains("inputmethod") ||
+            lower.contains("keyboard") ||
+            lower.contains("sogou") ||
+            lower.contains("baidu.input")
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -141,13 +172,13 @@ class AutomationService : AccessibilityService() {
         val yFrac = (rect.centerY().toFloat() / dispH).coerceIn(0f, 1f)
         val step = CoordStep(
             id = CoordStore.newId(),
-            name = CoordStore.nextDefaultName(this, category),
+            name = CoordStore.nextDefaultName(this, category, recordingPlatform ?: currentPlatform),
             action = if (isLong) StepAction.LONG_PRESS else StepAction.TAP,
             xFrac = xFrac,
             yFrac = yFrac,
             durationMs = if (isLong) 650L else 60L
         )
-        val steps = CoordStore.addStep(this, category, step)
+        val steps = CoordStore.addStep(this, category, step, recordingPlatform ?: currentPlatform)
         statusLine = "标记中：${category.label} 已记 ${steps.size} 个点"
         CoordStore.appendLog(this, "标记记录：${category.label} ${step.describe()}")
         showFeedbackDot(xFrac, yFrac, steps.size.toString())
@@ -155,11 +186,15 @@ class AutomationService : AccessibilityService() {
         notifyState()
     }
 
-    fun startRecording(category: CoordCategory) {
+    fun startRecording(category: CoordCategory, platformLabel: String? = null) {
+        val platform = resolvePlatform(category, platformLabel)
         currentCategory = category
+        currentPlatform = platform
         recordingCategory = category
-        statusLine = "全屏标点监控中：${category.label}，滑动点击会被记录并模拟"
-        CoordStore.appendLog(this, "开始标点：${category.label} 全屏监控已开，捕获点击/滑动/长按轨迹并立即模拟")
+        recordingPlatform = platform
+        CoordStore.setPlatform(this, category, platform)
+        statusLine = "全屏标点监控中：${CoordStore.scopeLabel(category, platform)}，滑动点击会被记录并模拟"
+        CoordStore.appendLog(this, "开始标点：${CoordStore.scopeLabel(category, platform)} 全屏监控已开，捕获点击/滑动/长按轨迹并立即模拟")
         showCaptureOverlay()
         updatePanelStatus()
         notifyState()
@@ -167,51 +202,160 @@ class AutomationService : AccessibilityService() {
 
     fun stopRecording() {
         val category = recordingCategory ?: return
+        val platform = recordingPlatform ?: currentPlatform
         recordingCategory = null
+        recordingPlatform = null
         removeCaptureOverlay()
-        val count = CoordStore.loadSteps(this, category).size
-        statusLine = "标记完成：${category.label} 共 $count 个点，可回软件命名（可不命名）"
-        CoordStore.appendLog(this, "标记完成：${category.label} 共 $count 个点")
-        Toast.makeText(this, "标记完成：${category.label} $count 个点", Toast.LENGTH_SHORT).show()
+        val count = CoordStore.loadSteps(this, category, platform).size
+        statusLine = "标记完成：${CoordStore.scopeLabel(category, platform)} 共 $count 个点，可回软件命名（可不命名）"
+        CoordStore.appendLog(this, "标记完成：${CoordStore.scopeLabel(category, platform)} 共 $count 个点")
+        Toast.makeText(this, "标记完成：${CoordStore.scopeLabel(category, platform)} $count 个点", Toast.LENGTH_SHORT).show()
         updatePanelStatus()
         notifyState()
     }
 
     // ---------------- 手势执行 ----------------
-    fun executeCategory(category: CoordCategory) {
+    fun executeCategory(category: CoordCategory, platformLabel: String? = null) {
         if (executing) {
             CoordStore.appendLog(this, "执行被拒绝：已有执行进行中")
             return
         }
+        val platform = resolvePlatform(category, platformLabel)
         currentCategory = category
-        val steps = CoordStore.loadSteps(this, category)
+        currentPlatform = platform
+        executionPlatform = platform
+        CoordStore.setPlatform(this, category, platform)
+        val folder = CoordStore.selectedFolder(this, category, platform)
+        val steps = CoordStore.loadSteps(this, category, platform)
         if (steps.isEmpty()) {
-            statusLine = "执行失败：${category.label} 没有点位，先标记"
-            CoordStore.appendLog(this, "执行失败：${category.label} 点位为空；下一步：先开始标记")
-            notifyState()
+            failStart(category, platform, "点位为空", "先在${CoordStore.scopeLabel(category, platform)}开始标点")
             return
         }
-        val platform = CoordStore.platform(this, category)
         val expectedPackage = PlatformRegistry.packageFor(platform)
-        if (expectedPackage.isNotBlank() && lastForegroundPackage.isNotBlank() &&
-            lastForegroundPackage != expectedPackage && lastForegroundPackage != packageName
-        ) {
-            statusLine = "执行停止：当前不在$platform"
-            CoordStore.appendLog(
-                this,
-                "执行停止：期望平台=$platform（$expectedPackage），实际前台=$lastForegroundPackage；下一步：先打开$platform 再执行"
+        if (expectedPackage.isBlank() || !PlatformRegistry.isSupported(platform)) {
+            failStart(
+                category,
+                platform,
+                PlatformRegistry.unsupportedReason(platform).ifBlank { "平台未内置：$platform" },
+                "换一个已内置平台后重试"
             )
-            notifyState()
             return
         }
         executing = true
         executionCancelled = false
-        val folder = CoordStore.selectedFolder(this, category)
-        statusLine = "执行中：${folder.name} 共 ${steps.size} 步，循环 ${folder.repeatCount} 次"
-        CoordStore.appendLog(this, "开始执行：${category.label}/${folder.name} 共 ${steps.size} 步，循环 ${folder.repeatCount} 次，平台=$platform")
+        executionExpectedPackage = expectedPackage
+        statusLine = "执行准备：打开${CoordStore.scopeLabel(category, platform)}"
+        CoordStore.appendLog(
+            this,
+            "开始执行：${CoordStore.scopeLabel(category, platform)}/${folder.name} 共 ${steps.size} 步，循环 ${folder.repeatCount} 次；先打开目标并确认前台，再派发点位"
+        )
+        hidePanel()
         updatePanelStatus()
         notifyState()
-        runStep(category, steps, 0, 1, folder.repeatCount)
+        openTargetThenRun(category, platform, folder, steps)
+    }
+
+    private fun failStart(category: CoordCategory, platform: String, reason: String, nextStep: String) {
+        executing = false
+        statusLine = "执行停止：$reason"
+        CoordStore.appendLog(
+            this,
+            "执行失败：${CoordStore.scopeLabel(category, platform)}；原因=$reason；期望包名=${PlatformRegistry.packageFor(platform)}，实际前台=${currentForegroundPackage().ifBlank { "未知" }}；下一步：$nextStep"
+        )
+        Toast.makeText(this, "执行停止：$reason", Toast.LENGTH_LONG).show()
+        updatePanelStatus()
+        notifyState()
+    }
+
+    private fun launchPlatformForExecution(platform: String): LinkResolver.OpenResult {
+        val pkg = PlatformRegistry.packageFor(platform)
+        if (pkg.isBlank()) {
+            return LinkResolver.OpenResult(false, platform, null, "打开平台", "平台未内置：$platform")
+        }
+        val intent = packageManager.getLaunchIntentForPackage(pkg)
+            ?: return LinkResolver.OpenResult(false, platform, pkg, "打开平台", "$platform 未安装（$pkg）")
+        return runCatching {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            LinkResolver.OpenResult(true, platform, pkg, "打开平台", "")
+        }.getOrElse {
+            LinkResolver.OpenResult(false, platform, pkg, "打开平台", "打开平台失败：${it.javaClass.simpleName} ${it.message}")
+        }
+    }
+
+    private fun openTargetThenRun(
+        category: CoordCategory,
+        platform: String,
+        folder: ScriptFolder,
+        steps: List<CoordStep>
+    ) {
+        val link = if (category == CoordCategory.PUBLISH) {
+            ""
+        } else {
+            CoordStore.currentLink(this, category, platform).orEmpty()
+        }
+        statusLine = if (link.isBlank()) "执行准备：打开$platform" else "执行准备：打开当前链接"
+        updatePanelStatus()
+        notifyState()
+        Thread {
+            val result = if (link.isBlank()) {
+                launchPlatformForExecution(platform)
+            } else {
+                LinkResolver.openVideoLinkDetailed(this, link)
+            }
+            mainHandler.post {
+                if (executionCancelled) return@post
+                if (!result.success) {
+                    failStart(category, platform, "打开目标失败：${result.reason}", "检查链接、平台安装和登录状态后重试")
+                    return@post
+                }
+                val resultPlatform = result.platform.takeIf { it.isNotBlank() }
+                    ?.let { CoordStore.canonicalPlatform(it) }
+                if (resultPlatform != null && resultPlatform != platform) {
+                    failStart(
+                        category,
+                        platform,
+                        "链接平台不一致：链接属于$resultPlatform，当前脚本夹属于$platform",
+                        "切到$resultPlatform 的脚本夹或换${platform}链接后重试"
+                    )
+                    return@post
+                }
+                CoordStore.appendLog(
+                    this,
+                    "执行目标已打开：${CoordStore.scopeLabel(category, platform)} 方式=${result.method} 包名=${result.packageName ?: executionExpectedPackage}"
+                )
+                waitForForegroundThenRun(category, platform, folder, steps, 0)
+            }
+        }.start()
+    }
+
+    private fun waitForForegroundThenRun(
+        category: CoordCategory,
+        platform: String,
+        folder: ScriptFolder,
+        steps: List<CoordStep>,
+        attempt: Int
+    ) {
+        if (executionCancelled) return
+        val actual = currentForegroundPackage()
+        if (actual == executionExpectedPackage) {
+            CoordStore.appendLog(this, "执行前台已确认：期望=$executionExpectedPackage，实际=$actual")
+            runStep(category, platform, steps, 0, 1, folder.repeatCount)
+            return
+        }
+        if (attempt >= 40) {
+            failStart(
+                category,
+                platform,
+                "等待目标前台超时：期望=$executionExpectedPackage，实际=${actual.ifBlank { "未知" }}",
+                "确认$platform 已打开到目标页面后重新执行"
+            )
+            return
+        }
+        statusLine = "执行准备：等待$platform 打开（实际前台=${actual.ifBlank { "未知" }}）"
+        updatePanelStatus()
+        notifyState()
+        mainHandler.postDelayed({ waitForForegroundThenRun(category, platform, folder, steps, attempt + 1) }, 300L)
     }
 
     fun stopExecution() {
@@ -223,38 +367,77 @@ class AutomationService : AccessibilityService() {
         notifyState()
     }
 
-    private fun runStep(category: CoordCategory, steps: List<CoordStep>, index: Int, cycle: Int = 1, repeat: Int = 1) {
+    private fun verifyStepForeground(
+        category: CoordCategory,
+        platform: String,
+        index: Int,
+        step: CoordStep
+    ): Boolean {
+        val actual = currentForegroundPackage()
+        if (actual == packageName) {
+            failExecution(category, platform, index, step, "已回到本软件，目标页面不在前台")
+            return false
+        }
+        val actualPlatform = PlatformRegistry.labelForPackage(actual)
+        if (actualPlatform != null && actualPlatform != platform) {
+            failExecution(category, platform, index, step, "当前前台平台不一致：期望$platform，实际$actualPlatform（$actual）")
+            return false
+        }
+        if (actual.isNotBlank() && actual != executionExpectedPackage && !isTransientForegroundPackage(actual)) {
+            failExecution(category, platform, index, step, "目标页面不在前台：期望=$executionExpectedPackage，实际=$actual")
+            return false
+        }
+        return true
+    }
+
+    private fun runStep(
+        category: CoordCategory,
+        platform: String,
+        steps: List<CoordStep>,
+        index: Int,
+        cycle: Int = 1,
+        repeat: Int = 1
+    ) {
         if (executionCancelled) return
         if (index >= steps.size) {
             if (cycle < repeat) {
                 CoordStore.appendLog(this, "第${cycle}轮完成，继续第${cycle + 1}/$repeat 轮")
                 statusLine = "执行中：第${cycle + 1}/$repeat 轮"
                 updatePanelStatus()
-                mainHandler.postDelayed({ runStep(category, steps, 0, cycle + 1, repeat) }, 600L)
+                mainHandler.postDelayed({ runStep(category, platform, steps, 0, cycle + 1, repeat) }, 600L)
                 return
             }
             executing = false
-            statusLine = "执行完成：${category.label} ${steps.size} 步 × $repeat 轮全部派发"
-            CoordStore.appendLog(this, "执行完成：${category.label} ${steps.size} 步 × $repeat 轮全部派发完成")
-            Toast.makeText(this, "执行完成：${category.label}", Toast.LENGTH_SHORT).show()
+            statusLine = "执行完成：${CoordStore.scopeLabel(category, platform)} ${steps.size} 步 × $repeat 轮全部派发"
+            CoordStore.appendLog(this, "执行完成：${CoordStore.scopeLabel(category, platform)} ${steps.size} 步 × $repeat 轮全部派发完成")
+            Toast.makeText(this, "执行完成：${CoordStore.scopeLabel(category, platform)}", Toast.LENGTH_SHORT).show()
             updatePanelStatus()
             notifyState()
             return
         }
         val step = steps[index]
+        if (!verifyStepForeground(category, platform, index, step)) return
         statusLine = "执行中：第${index + 1}/${steps.size}步 ${step.name}"
         updatePanelStatus()
         notifyState()
         when (step.action) {
             StepAction.WAIT -> {
-                mainHandler.postDelayed({ runStep(category, steps, index + 1, cycle, repeat) }, step.durationMs.coerceAtLeast(100L))
+                mainHandler.postDelayed({ runStep(category, platform, steps, index + 1, cycle, repeat) }, step.durationMs.coerceAtLeast(100L))
             }
-            StepAction.INPUT -> runInputStep(category, steps, index, step, cycle, repeat)
-            else -> dispatchStepGesture(category, steps, index, step, cycle, repeat)
+            StepAction.INPUT -> runInputStep(category, platform, steps, index, step, cycle, repeat)
+            else -> dispatchStepGesture(category, platform, steps, index, step, cycle, repeat)
         }
     }
 
-    private fun dispatchStepGesture(category: CoordCategory, steps: List<CoordStep>, index: Int, step: CoordStep, cycle: Int = 1, repeat: Int = 1) {
+    private fun dispatchStepGesture(
+        category: CoordCategory,
+        platform: String,
+        steps: List<CoordStep>,
+        index: Int,
+        step: CoordStep,
+        cycle: Int = 1,
+        repeat: Int = 1
+    ) {
         val (dispW, dispH) = displaySize()
         val x = step.xFrac * dispW
         val y = step.yFrac * dispH
@@ -288,33 +471,52 @@ class AutomationService : AccessibilityService() {
                     setOverlaysTouchable(true)
                     CoordStore.appendLog(this@AutomationService, "第${index + 1}步已派发：${step.describe()}")
                     mainHandler.postDelayed(
-                        { runStep(category, steps, index + 1, cycle, repeat) },
+                        { runStep(category, platform, steps, index + 1, cycle, repeat) },
                         step.delayAfterMs.coerceAtLeast(100L)
                     )
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
                     setOverlaysTouchable(true)
-                    failExecution(category, index, step, "系统取消了手势派发")
+                    failExecution(category, platform, index, step, "系统取消了手势派发")
                 }
             },
             mainHandler
         )
         if (!dispatched) {
             setOverlaysTouchable(true)
-            failExecution(category, index, step, "手势派发被系统拒绝（dispatchGesture 返回 false）")
+            failExecution(category, platform, index, step, "手势派发被系统拒绝（dispatchGesture 返回 false）")
         }
     }
 
-    private fun runInputStep(category: CoordCategory, steps: List<CoordStep>, index: Int, step: CoordStep, cycle: Int = 1, repeat: Int = 1) {
-        val text = CoordStore.text(this, category)
+    private fun runInputStep(
+        category: CoordCategory,
+        platform: String,
+        steps: List<CoordStep>,
+        index: Int,
+        step: CoordStep,
+        cycle: Int = 1,
+        repeat: Int = 1,
+        attempt: Int = 0
+    ) {
+        if (executionCancelled) return
+        val text = CoordStore.text(this, category, platform)
         if (text.isBlank()) {
-            failExecution(category, index, step, "本分类文字为空，先在软件里填写${category.textLabel}")
+            failExecution(category, platform, index, step, "本分类文字为空，先在软件里填写${category.textLabel}")
             return
         }
         val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focused == null || !focused.isEditable) {
-            failExecution(category, index, step, "当前没有可输入的焦点框，请先点输入框再执行")
+            if (attempt < 8) {
+                statusLine = "执行中：第${index + 1}步等待输入框焦点"
+                updatePanelStatus()
+                mainHandler.postDelayed(
+                    { runInputStep(category, platform, steps, index, step, cycle, repeat, attempt + 1) },
+                    250L
+                )
+            } else {
+                failExecution(category, platform, index, step, "当前没有可输入的焦点框，请先点输入框再执行")
+            }
             return
         }
         val args = Bundle().apply {
@@ -323,35 +525,39 @@ class AutomationService : AccessibilityService() {
         val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         if (ok) {
             CoordStore.appendLog(this, "第${index + 1}步已输入文字：${step.name}")
-            mainHandler.postDelayed({ runStep(category, steps, index + 1, cycle, repeat) }, step.delayAfterMs.coerceAtLeast(100L))
+            mainHandler.postDelayed({ runStep(category, platform, steps, index + 1, cycle, repeat) }, step.delayAfterMs.coerceAtLeast(100L))
         } else {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("automation", text))
             val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             if (pasted) {
                 CoordStore.appendLog(this, "第${index + 1}步已粘贴文字：${step.name}")
-                mainHandler.postDelayed({ runStep(category, steps, index + 1, cycle, repeat) }, step.delayAfterMs.coerceAtLeast(100L))
+                mainHandler.postDelayed({ runStep(category, platform, steps, index + 1, cycle, repeat) }, step.delayAfterMs.coerceAtLeast(100L))
             } else {
-                failExecution(category, index, step, "文字写入和粘贴都失败")
+                failExecution(category, platform, index, step, "文字写入和粘贴都失败")
             }
         }
     }
 
-    private fun failExecution(category: CoordCategory, index: Int, step: CoordStep, reason: String) {
+    private fun failExecution(
+        category: CoordCategory,
+        platform: String,
+        index: Int,
+        step: CoordStep,
+        reason: String
+    ) {
         executing = false
-        val platform = CoordStore.platform(this, category)
         val expectedPackage = PlatformRegistry.packageFor(platform)
         statusLine = "执行停止：第${index + 1}步失败"
         CoordStore.appendLog(
             this,
-            "执行失败：第${index + 1}步 ${step.describe()}；原因=$reason；期望平台=$platform（$expectedPackage），实际前台=$lastForegroundPackage；下一步：处理后重新执行"
+            "执行失败：${CoordStore.scopeLabel(category, platform)} 第${index + 1}步 ${step.describe()}；原因=$reason；期望平台=$platform（$expectedPackage），实际前台=${currentForegroundPackage().ifBlank { "未知" }}；下一步：处理后重新执行"
         )
         Toast.makeText(this, "第${index + 1}步失败：$reason", Toast.LENGTH_LONG).show()
         updatePanelStatus()
         notifyState()
     }
 
-    /** 触碰自测：派发一次指定位置点击，只验证手势通道真实可用。 */
     fun runTouchSelfTestAt(xPx: Int, yPx: Int) {
         val path = Path().apply {
             moveTo(xPx.toFloat(), yPx.toFloat())
@@ -475,7 +681,7 @@ class AutomationService : AccessibilityService() {
         val last = pathFrac.last()
         val step = CoordStep(
             id = CoordStore.newId(),
-            name = CoordStore.nextDefaultName(this, category),
+            name = CoordStore.nextDefaultName(this, category, recordingPlatform ?: currentPlatform),
             action = action,
             xFrac = first.first,
             yFrac = first.second,
@@ -488,7 +694,7 @@ class AutomationService : AccessibilityService() {
             },
             path = if (action == StepAction.SWIPE) pathFrac else emptyList()
         )
-        val steps = CoordStore.addStep(this, category, step)
+        val steps = CoordStore.addStep(this, category, step, recordingPlatform ?: currentPlatform)
         statusLine = "已记录：${step.describe()}（共 ${steps.size} 步），正在模拟"
         CoordStore.appendLog(this, "全屏标点记录：${category.label} ${step.describe()}")
         showFeedbackDot(last.first, last.second, steps.size.toString())
@@ -620,6 +826,7 @@ class AutomationService : AccessibilityService() {
 
     private fun showPanel() {
         if (panelView != null) return
+        currentPlatform = platformFromForeground() ?: CoordStore.platform(this, currentCategory)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -638,24 +845,36 @@ class AutomationService : AccessibilityService() {
         }
         panelStatus = status
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val categoryBtn = smallButton("分类：${currentCategory.label}") {
+        val categoryBtn = smallButton(currentCategory.label) {
             currentCategory = when (currentCategory) {
                 CoordCategory.COMMENT -> CoordCategory.PUBLISH
                 CoordCategory.PUBLISH -> CoordCategory.SEARCH
                 CoordCategory.SEARCH -> CoordCategory.COMMENT
             }
-            categoryButton?.text = "分类：${currentCategory.label}"
+            currentPlatform = platformFromForeground() ?: CoordStore.platform(this, currentCategory)
+            categoryButton?.text = currentCategory.label
+            platformButton?.text = currentPlatform
             updatePanelStatus()
         }
         categoryButton = categoryBtn
+        val platformBtn = smallButton(currentPlatform) {
+            val supported = PlatformRegistry.platforms.filter { it.supported }.map { it.label }
+            val index = supported.indexOf(currentPlatform).coerceAtLeast(0)
+            currentPlatform = supported[(index + 1) % supported.size]
+            CoordStore.setPlatform(this, currentCategory, currentPlatform)
+            platformButton?.text = currentPlatform
+            updatePanelStatus()
+        }
+        platformButton = platformBtn
         val recordBtn = smallButton("开始标记") {
-            if (recordingCategory == null) startRecording(currentCategory) else stopRecording()
+            if (recordingCategory == null) startRecording(currentCategory, currentPlatform) else stopRecording()
         }
         recordButton = recordBtn
         row1.addView(categoryBtn)
+        row1.addView(platformBtn)
         row1.addView(recordBtn)
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(smallButton("执行") { executeCategory(currentCategory) })
+        row2.addView(smallButton("执行") { executeCategory(currentCategory, currentPlatform) })
         row2.addView(smallButton("停止") { stopExecution() })
         row2.addView(smallButton("收起") { hidePanel() })
         val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -720,13 +939,17 @@ class AutomationService : AccessibilityService() {
         panelStatus = null
         recordButton = null
         categoryButton = null
+        platformButton = null
     }
 
     private fun updatePanelStatus() {
         mainHandler.post {
-            val count = CoordStore.loadSteps(this, currentCategory).size
-            val folder = CoordStore.selectedFolder(this, currentCategory)
-            panelStatus?.text = "$statusLine\n${currentCategory.label}/${folder.name} 点位：$count 个，循环 ${folder.repeatCount} 次"
+            val count = CoordStore.loadSteps(this, currentCategory, currentPlatform).size
+            val folder = CoordStore.selectedFolder(this, currentCategory, currentPlatform)
+            panelStatus?.text = "$statusLine
+${CoordStore.scopeLabel(currentCategory, currentPlatform)}/${folder.name} 点位：$count 个，循环 ${folder.repeatCount} 次"
+            categoryButton?.text = currentCategory.label
+            platformButton?.text = currentPlatform
             recordButton?.text = if (recordingCategory == null) "开始标记" else "停止标记"
         }
     }
@@ -734,11 +957,11 @@ class AutomationService : AccessibilityService() {
     private fun addSpecialStep(action: StepAction) {
         val step = CoordStep(
             id = CoordStore.newId(),
-            name = CoordStore.nextDefaultName(this, currentCategory),
+            name = CoordStore.nextDefaultName(this, currentCategory, currentPlatform),
             action = action,
             durationMs = if (action == StepAction.WAIT) 1000L else 0L
         )
-        val steps = CoordStore.addStep(this, currentCategory, step)
+        val steps = CoordStore.addStep(this, currentCategory, step, currentPlatform)
         statusLine = "已加${action.label}：${currentCategory.label} 共 ${steps.size} 步"
         CoordStore.appendLog(this, "加特殊步：${currentCategory.label} ${step.describe()}")
         updatePanelStatus()
@@ -780,12 +1003,12 @@ class AutomationService : AccessibilityService() {
             2 -> {
                 val step = CoordStep(
                     id = CoordStore.newId(),
-                    name = CoordStore.nextDefaultName(this, currentCategory),
+                    name = CoordStore.nextDefaultName(this, currentCategory, currentPlatform),
                     action = StepAction.SWIPE,
                     xFrac = swipeStartX, yFrac = swipeStartY,
                     x2Frac = xFrac, y2Frac = yFrac, durationMs = 320L
                 )
-                val steps = CoordStore.addStep(this, currentCategory, step)
+                val steps = CoordStore.addStep(this, currentCategory, step, currentPlatform)
                 cancelPlacement()
                 statusLine = "滑动已记录：${currentCategory.label} 共 ${steps.size} 步"
                 CoordStore.appendLog(this, "滑动记录：${currentCategory.label} ${step.describe()}")
@@ -796,11 +1019,11 @@ class AutomationService : AccessibilityService() {
             3 -> {
                 val step = CoordStep(
                     id = CoordStore.newId(),
-                    name = CoordStore.nextDefaultName(this, currentCategory),
+                    name = CoordStore.nextDefaultName(this, currentCategory, currentPlatform),
                     action = StepAction.TAP,
                     xFrac = xFrac, yFrac = yFrac, durationMs = 90L
                 )
-                val steps = CoordStore.addStep(this, currentCategory, step)
+                val steps = CoordStore.addStep(this, currentCategory, step, currentPlatform)
                 cancelPlacement()
                 statusLine = "放点已记录：${step.describe()}，正在试触发"
                 CoordStore.appendLog(this, "放点记录：${currentCategory.label} ${step.describe()}")
@@ -927,7 +1150,7 @@ class AutomationService : AccessibilityService() {
         } else if (placementStage == 2) {
             val step = CoordStep(
                 id = CoordStore.newId(),
-                name = CoordStore.nextDefaultName(this, currentCategory),
+                name = CoordStore.nextDefaultName(this, currentCategory, currentPlatform),
                 action = StepAction.SWIPE,
                 xFrac = swipeStartX,
                 yFrac = swipeStartY,
@@ -935,7 +1158,7 @@ class AutomationService : AccessibilityService() {
                 y2Frac = yFrac,
                 durationMs = 320L
             )
-            val steps = CoordStore.addStep(this, currentCategory, step)
+            val steps = CoordStore.addStep(this, currentCategory, step, currentPlatform)
             placementStage = 0
             markerView?.let { runCatching { windowManager.removeView(it) } }
             markerView = null
