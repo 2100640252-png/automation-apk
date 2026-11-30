@@ -274,6 +274,36 @@ object CoordStore {
         return true
     }
 
+    // ---------- 预定任务点位（每个预定任务独立保存） ----------
+    fun loadScheduleSteps(context: Context, taskId: Long): MutableList<CoordStep> {
+        val raw = prefs(context).getString("steps_schedule_$taskId", "[]") ?: "[]"
+        return parseSteps(raw)
+    }
+
+    fun saveScheduleSteps(context: Context, taskId: Long, steps: List<CoordStep>) {
+        prefs(context).edit().putString("steps_schedule_$taskId", stepsToJson(steps)).apply()
+    }
+
+    fun addScheduleStep(context: Context, taskId: Long, step: CoordStep): List<CoordStep> {
+        val steps = loadScheduleSteps(context, taskId)
+        steps.add(step)
+        saveScheduleSteps(context, taskId, steps)
+        return steps
+    }
+
+    fun nextScheduleDefaultName(context: Context, taskId: Long): String =
+        "点${loadScheduleSteps(context, taskId).size + 1}"
+
+    fun copyFolderStepsToSchedule(context: Context, taskId: Long, folderId: Long): Int {
+        val copied = loadFolderSteps(context, folderId).map { it.copy(id = newId()) }
+        saveScheduleSteps(context, taskId, copied)
+        return copied.size
+    }
+
+    fun deleteScheduleSteps(context: Context, taskId: Long) {
+        prefs(context).edit().remove("steps_schedule_$taskId").apply()
+    }
+
     // ---------- 点位（当前窗口 + 平台的当前脚本夹） ----------
     fun loadSteps(
         context: Context,

@@ -11,6 +11,8 @@ object PlatformRegistry {
         val packageName: String,
         val supported: Boolean = true,
         val unsupportedReason: String = "",
+        val searchSupported: Boolean = true,
+        val searchUnsupportedReason: String = "",
         val aliases: List<String> = emptyList(),
         val searchTexts: List<String> = listOf("搜索", "Search"),
         val searchDescriptions: List<String> = listOf("搜索", "Search"),
@@ -103,14 +105,44 @@ object PlatformRegistry {
             publicWebReason = "X/推特公开网页有登录墙，无法可靠采集"
         ),
         PlatformInfo(
+            label = "QQ",
+            packageName = "com.tencent.mobileqq",
+            searchSupported = false,
+            searchUnsupportedReason = "QQ 只支持直接打开和坐标执行，不做话题找素材搜索",
+            aliases = listOf("qq", "腾讯QQ"),
+            searchTexts = listOf("搜索", "Search"),
+            searchDescriptions = listOf("搜索", "Search"),
+            searchViewIdHints = listOf("search")
+        ),
+        PlatformInfo(
+            label = "WhatsApp",
+            packageName = "com.whatsapp",
+            searchSupported = false,
+            searchUnsupportedReason = "WhatsApp 只支持直接打开、链接直达和坐标执行，不做话题找素材搜索",
+            aliases = listOf("whatsapp", "wa.me", "api.whatsapp.com"),
+            searchTexts = listOf("Search", "搜索"),
+            searchDescriptions = listOf("Search", "搜索"),
+            searchViewIdHints = listOf("search")
+        ),
+        PlatformInfo(
+            label = "Telegram",
+            packageName = "org.telegram.messenger",
+            searchSupported = false,
+            searchUnsupportedReason = "Telegram 只支持直接打开、链接直达和坐标执行，不做话题找素材搜索",
+            aliases = listOf("telegram", "t.me", "tg"),
+            searchTexts = listOf("Search", "搜索"),
+            searchDescriptions = listOf("Search", "搜索"),
+            searchViewIdHints = listOf("search")
+        ),
+        PlatformInfo(
             label = "微信/视频号",
             packageName = "com.tencent.mm",
-            supported = false,
-            unsupportedReason = "微信/视频号没有可稳定直达的公开搜索入口，当前版本不支持话题找素材搜索",
-            aliases = listOf("微信", "视频号", "WeChat"),
-            searchTexts = emptyList(),
-            searchDescriptions = emptyList(),
-            searchViewIdHints = emptyList()
+            searchSupported = false,
+            searchUnsupportedReason = "微信/视频号没有可稳定直达的公开搜索入口，只支持直接打开微信和坐标执行",
+            aliases = listOf("微信", "视频号", "WeChat", "weixin"),
+            searchTexts = listOf("搜索", "Search"),
+            searchDescriptions = listOf("搜索", "Search"),
+            searchViewIdHints = listOf("search")
         )
     )
 
@@ -132,6 +164,13 @@ object PlatformRegistry {
         platforms.firstOrNull { it.packageName == packageName && it.supported }?.label
 
     fun isSupported(platform: String): Boolean = find(platform)?.supported == true
+
+    fun isSearchSupported(platform: String): Boolean = find(platform)?.searchSupported == true
+
+    fun searchUnsupportedReason(platform: String): String {
+        val info = find(platform) ?: return "未内置平台：$platform"
+        return if (info.searchSupported) "" else info.searchUnsupportedReason
+    }
 
     fun unsupportedReason(platform: String): String {
         val info = find(platform) ?: return "未内置平台：$platform"

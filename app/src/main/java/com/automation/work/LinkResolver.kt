@@ -47,6 +47,10 @@ object LinkResolver {
     )
 
     private val urlRegex = Regex("https?://[^\\s]+", RegexOption.IGNORE_CASE)
+    private val schemeRegex = Regex("[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s]+", RegexOption.IGNORE_CASE)
+    private val whatsappPhone = Regex("(?:wa\\.me/|phone=)(\\+?\\d{6,})", RegexOption.IGNORE_CASE)
+    private val telegramDomain = Regex("(?:t\\.me/|telegram\\.me/|domain=)([A-Za-z0-9_]{3,})", RegexOption.IGNORE_CASE)
+    private val telegramPost = Regex("(?:t\\.me/|telegram\\.me/)[A-Za-z0-9_]+/(\\d+)", RegexOption.IGNORE_CASE)
     private val douyinId = Regex("(?:video/|aweme/detail/|share/video/|modal_id=|aweme_id=)(\\d{8,})")
     private val kuaishouId = Regex("(?:short-video/|photoId=|workId=|/fw/photo/|/photo/)([A-Za-z0-9_-]{6,})")
     private val xhsId = Regex("(?:explore/|discovery/item/|/item/)([0-9a-fA-F]{16,})")
@@ -58,9 +62,9 @@ object LinkResolver {
 
     fun normalize(link: String): String {
         val raw = link.trim()
-        val found = urlRegex.find(raw)?.value?.trimEnd('。', '，', ',', '）', ')', ']', '】')
+        val found = (urlRegex.find(raw) ?: schemeRegex.find(raw))?.value?.trimEnd('。', '，', ',', '）', ')', ']', '】')
         val t = (found ?: raw).trim()
-        return if (t.startsWith("http://", ignoreCase = true) || t.startsWith("https://", ignoreCase = true)) {
+        return if (t.contains("://")) {
             t
         } else {
             "https://$t"
@@ -69,6 +73,10 @@ object LinkResolver {
 
     /** 手动跟随重定向拿最终 URL（不登录，只读公开跳转头）。必须在后台线程调用。 */
     fun resolveFinalUrl(link: String): String {
+        val normalized = normalize(link)
+        if (!normalized.startsWith("http://", ignoreCase = true) && !normalized.startsWith("https://", ignoreCase = true)) {
+            return normalized
+        }
         return try {
             var url = URL(normalize(link))
             var hops = 0
@@ -165,6 +173,39 @@ object LinkResolver {
                 val deep = mutableListOf<Uri>()
                 if (id != null) deep.add(Uri.parse("https://x.com/i/status/$id"))
                 TargetInfo("X/推特", "com.twitter.android", id, deep)
+            }
+            has("whatsapp://", "wa.me", "api.whatsapp.com", "chat.whatsapp.com") -> {
+                val phone = whatsappPhone.find(both)?.groupValues?.getOrNull(1)?.removePrefix("+")
+                val deep = mutableListOf<Uri>()
+                if (!phone.isNullOrBlank()) {
+                    deep.add(Uri.parse("whatsapp://send?phone=$phone"))
+                    deep.add(Uri.parse("https://wa.me/$phone"))
+                }
+                if (original.contains("://")) deep.add(Uri.parse(original))
+                TargetInfo("WhatsApp", "com.whatsapp", phone, deep)
+            }
+            has("tg://", "t.me", "telegram.me", "telegram.dog") -> {
+                val domain = telegramDomain.find(both)?.groupValues?.getOrNull(1)
+                val post = telegramPost.find(both)?.groupValues?.getOrNull(1)
+                val deep = mutableListOf<Uri>()
+                if (!domain.isNullOrBlank()) {
+                    val postPart = if (!post.isNullOrBlank()) "&post=$post" else ""
+                    deep.add(Uri.parse("tg://resolve?domain=$domain$postPart"))
+                    deep.add(Uri.parse("https://t.me/$domain" + if (!post.isNullOrBlank()) "/$post" else ""))
+                }
+                if (original.contains("://")) deep.add(Uri.parse(original))
+                TargetInfo("Telegram", "org.telegram.messenger", domain, deep)
+            }
+            has("weixin://", "weixin.qq.com", "wx.qq.com") -> {
+                val deep = mutableListOf<Uri>()
+                if (original.contains("://")) deep.add(Uri.parse(original))
+                deep.add(Uri.parse("weixin://"))
+                TargetInfo("微信/视频号", "com.tencent.mm", null, deep)
+            }
+            has("mqqapi://", "mqq://", "qq://", "im.qq.com", "wpa.qq.com", "qq.com/cgi-bin") -> {
+                val deep = mutableListOf<Uri>()
+                if (original.contains("://")) deep.add(Uri.parse(original))
+                TargetInfo("QQ", "com.tencent.mobileqq", null, deep)
             }
             else -> null
         }

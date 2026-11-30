@@ -4,10 +4,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -57,6 +61,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Calendar
 
 private val Bg = Color(0xFF0F172A)
 private val SurfaceColor = Color(0xFF1E293B)
@@ -92,9 +97,16 @@ private fun AppScreen() {
     var tab by remember { mutableIntStateOf(0) }
     var refresh by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
+        var lastScheduleWarningAt = 0L
         while (true) {
             delay(1000)
             refresh++
+            val now = System.currentTimeMillis()
+            val hasFutureSchedule = ScheduleStore.tasks(context).any { it.enabled && it.triggerAtMillis > now }
+            if (hasFutureSchedule && !AutomationService.isConnected() && now - lastScheduleWarningAt >= 20000L) {
+                lastScheduleWarningAt = now
+                ScheduleManager.vibrateWarning(context, "倒计时期间无障碍未连接，无法控制手机")
+            }
         }
     }
     Column(
@@ -124,7 +136,8 @@ private fun AppScreen() {
             TabButton("评论", tab == 0) { tab = 0 }
             TabButton("视频发布", tab == 1) { tab = 1 }
             TabButton("搜索", tab == 2) { tab = 2 }
-            TabButton("日志", tab == 3) { tab = 3 }
+            TabButton("预定", tab == 3) { tab = 3 }
+            TabButton("日志", tab == 4) { tab = 4 }
         }
         Spacer(Modifier.height(10.dp))
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
@@ -132,6 +145,7 @@ private fun AppScreen() {
                 0 -> CategoryPage(context, CoordCategory.COMMENT, refresh) { refresh++ }
                 1 -> CategoryPage(context, CoordCategory.PUBLISH, refresh) { refresh++ }
                 2 -> CategoryPage(context, CoordCategory.SEARCH, refresh) { refresh++ }
+                3 -> SchedulePage(context, refresh) { refresh++ }
                 else -> LogPage(context, refresh) { refresh++ }
             }
         }
@@ -512,6 +526,314 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
         }
     }
     Text("滑动步：在目标 App 悬浮窗里点“加滑动”，拖红点定起点和终点。", color = SubText, fontSize = 12.sp)
+}
+
+
+@Composable
+private fun SchedulePage(context: Context, refresh: Int, bump: () -> Unit) {
+    var tasks by remember(refresh) { mutableStateOf(ScheduleStore.tasks(context)) }
+    var selectedTaskId by remember { mutableStateOf(tasks.firstOrNull()?.id ?: -1L) }
+    val selectedTask = tasks.firstOrNull { it.id == selectedTaskId } ?: tasks.firstOrNull()
+
+    Text("预定任务", color = MainText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+    Text("一个任务只属于一个窗口和一个平台；可同时设置多个任务一起倒计时。", color = SubText, fontSize = 13.sp)
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SmallAction("新建预定任务") {
+            val task = ScheduleStore.createTask(context)
+            tasks = ScheduleStore.tasks(context)
+            selectedTaskId = task.id
+        }
+        SmallAction("刷新") { tasks = ScheduleStore.tasks(context) }
+    }
+    Spacer(Modifier.height(8.dp))
+    if (tasks.isEmpty()) {
+        Text("还没有预定任务。点新建预定任务后配置窗口、平台、时间和脚本。", color = SubText, fontSize = 13.sp)
+    }
+    tasks.forEach { task ->
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SurfaceColor),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+        ) {
+            Column(modifier = Modifier.padding(10.dp)) {
+                Text("${task.name} · ${CoordStore.scopeLabel(task.category, task.platform)}", color = MainText, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text("预定时间：${ScheduleStore.formatTime(task.triggerAtMillis)} · ${ScheduleStore.countdownText(task.triggerAtMillis)}", color = SubText, fontSize = 12.sp)
+                Text("状态：${task.status} ${task.lastResult}", color = SubText, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SmallAction(if (selectedTask?.id == task.id) "已选择" else "选择") { selectedTaskId = task.id }
+                    SmallAction(if (task.enabled) "暂停" else "开始预定") {
+                        val updated = task.copy(enabled = !task.enabled, status = if (!task.enabled) "倒计时中" else "已暂停")
+                        ScheduleStore.saveTask(context, updated)
+                        if (updated.enabled) ScheduleManager.schedule(context, updated) else ScheduleManager.cancel(context, updated.id)
+                        tasks = ScheduleStore.tasks(context)
+                    }
+                }
+            }
+        }
+    }
+
+    val task = selectedTask ?: return
+    Spacer(Modifier.height(10.dp))
+    Text("编辑：${task.name}", color = MainText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+
+    var name by remember(task.id) { mutableStateOf(task.name) }
+    var category by remember(task.id) { mutableStateOf(task.category) }
+    var platform by remember(task.id) { mutableStateOf(task.platform) }
+    var dayOffset by remember(task.id) { mutableStateOf(dayOffsetFromToday(task.triggerAtMillis)) }
+    var hour by remember(task.id) { mutableStateOf(Calendar.getInstance().apply { timeInMillis = task.triggerAtMillis }.get(Calendar.HOUR_OF_DAY)) }
+    var minute by remember(task.id) { mutableStateOf(Calendar.getInstance().apply { timeInMillis = task.triggerAtMillis }.get(Calendar.MINUTE)) }
+    var text by remember(task.id) { mutableStateOf(task.text) }
+    var link by remember(task.id) { mutableStateOf(task.link) }
+    var repeat by remember(task.id) { mutableStateOf(task.repeatCount) }
+    var attachmentUri by remember(task.id) { mutableStateOf(task.attachmentUri) }
+    var attachmentName by remember(task.id) { mutableStateOf(task.attachmentName) }
+    var attachmentMime by remember(task.id) { mutableStateOf(task.attachmentMime) }
+    var attachmentSize by remember(task.id) { mutableStateOf(task.attachmentSize) }
+    var sourceCategory by remember(task.id) { mutableStateOf(CoordCategory.COMMENT) }
+    var sourcePlatform by remember(task.id) { mutableStateOf(task.platform) }
+    var steps by remember(task.id, refresh) { mutableStateOf(CoordStore.loadScheduleSteps(context, task.id)) }
+
+    fun triggerAt(): Long {
+        val cal = Calendar.getInstance()
+        cal.add(Calendar.DAY_OF_YEAR, dayOffset)
+        cal.set(Calendar.HOUR_OF_DAY, hour)
+        cal.set(Calendar.MINUTE, minute)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
+    }
+
+    fun buildTask(enabled: Boolean, status: String): ScheduledTask = task.copy(
+        name = name.ifBlank { task.name },
+        category = category,
+        platform = platform,
+        triggerAtMillis = triggerAt(),
+        enabled = enabled,
+        status = status,
+        text = text,
+        link = link,
+        attachmentUri = attachmentUri,
+        attachmentName = attachmentName,
+        attachmentMime = attachmentMime,
+        attachmentSize = attachmentSize,
+        repeatCount = repeat
+    )
+
+    fun save(start: Boolean): Boolean {
+        val at = triggerAt()
+        if (start && !ScheduleStore.isFutureWithinSevenDays(at)) {
+            Toast.makeText(context, "预定时间必须是未来 7 天内", Toast.LENGTH_LONG).show()
+            return false
+        }
+        val updated = buildTask(enabled = if (start) true else task.enabled, status = if (start) "倒计时中" else task.status)
+        ScheduleStore.saveTask(context, updated)
+        if (updated.enabled) ScheduleManager.schedule(context, updated)
+        tasks = ScheduleStore.tasks(context)
+        bump()
+        return true
+    }
+
+    val attachmentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            attachmentUri = uri.toString()
+            attachmentMime = context.contentResolver.getType(uri).orEmpty()
+            val info = queryAttachmentInfo(context, uri)
+            attachmentName = info.first
+            attachmentSize = info.second
+            CoordStore.appendLog(context, "预定任务附件已选择：${attachmentName.ifBlank { uri.toString() }} 类型=${attachmentMime.ifBlank { "未知" }} 大小=${formatFileSize(attachmentSize)}，软件不设文件大小上限")
+        }
+    }
+
+    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("任务名字") }, modifier = Modifier.fillMaxWidth())
+    Spacer(Modifier.height(8.dp))
+    Text("窗口", color = SubText, fontSize = 13.sp)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        CoordCategory.values().forEach { item ->
+            Button(
+                onClick = { category = item },
+                colors = ButtonDefaults.buttonColors(containerColor = if (category == item) Accent else SurfaceColor, contentColor = Color.White),
+                shape = RoundedCornerShape(8.dp)
+            ) { Text(item.label, fontSize = 13.sp) }
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    Text("平台", color = SubText, fontSize = 13.sp)
+    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        PlatformRegistry.platforms.filter { it.supported }.forEach { info ->
+            Button(
+                onClick = { platform = info.label },
+                colors = ButtonDefaults.buttonColors(containerColor = if (platform == info.label) Accent else SurfaceColor, contentColor = Color.White),
+                shape = RoundedCornerShape(8.dp)
+            ) { Text(info.label, fontSize = 13.sp) }
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    Text("预定时间：${ScheduleStore.formatTime(triggerAt())} · ${ScheduleStore.countdownText(triggerAt())}", color = MainText, fontSize = 13.sp)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        SmallAction("今天") { dayOffset = 0 }
+        SmallAction("明天") { dayOffset = 1 }
+        SmallAction("日期-") { dayOffset = (dayOffset - 1).coerceIn(0, 7) }
+        SmallAction("日期+") { dayOffset = (dayOffset + 1).coerceIn(0, 7) }
+        Text("+${dayOffset}天", color = MainText, fontSize = 13.sp)
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        SmallAction("时-") { hour = (hour - 1 + 24) % 24 }
+        SmallAction("时+") { hour = (hour + 1) % 24 }
+        SmallAction("分-") { minute = (minute - 5 + 60) % 60 }
+        SmallAction("分+") { minute = (minute + 5) % 60 }
+        Text(String.format("%02d:%02d", hour, minute), color = MainText, fontSize = 13.sp)
+    }
+    Spacer(Modifier.height(8.dp))
+    OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text(category.textLabel) }, modifier = Modifier.fillMaxWidth())
+    Spacer(Modifier.height(8.dp))
+    OutlinedTextField(value = link, onValueChange = { link = it }, label = { Text("链接（可空，空则打开平台）") }, modifier = Modifier.fillMaxWidth())
+    Spacer(Modifier.height(8.dp))
+    Text(if (attachmentUri.isBlank()) "附件：无，可选择文件/视频/图片，软件不设大小上限" else "附件：${attachmentName.ifBlank { attachmentUri }} · ${attachmentMime.ifBlank { "未知类型" }} · ${formatFileSize(attachmentSize)}", color = SubText, fontSize = 12.sp)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SmallAction("选择附件") { attachmentLauncher.launch(arrayOf("*/*")) }
+        SmallAction("清除附件") { attachmentUri = ""; attachmentName = ""; attachmentMime = ""; attachmentSize = -1L }
+        SmallAction("循环-") { repeat = (repeat - 1).coerceIn(1, 20) }
+        SmallAction("循环+") { repeat = (repeat + 1).coerceIn(1, 20) }
+        Text("循环 $repeat", color = MainText, fontSize = 13.sp)
+    }
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SmallAction("保存") { if (save(false)) Toast.makeText(context, "已保存", Toast.LENGTH_SHORT).show() }
+        SmallAction("开始预定") { if (save(true)) Toast.makeText(context, "预定已开始，倒计时中", Toast.LENGTH_SHORT).show() }
+        SmallAction("暂停") {
+            val updated = buildTask(enabled = false, status = "已暂停")
+            ScheduleStore.saveTask(context, updated)
+            ScheduleManager.cancel(context, updated.id)
+            tasks = ScheduleStore.tasks(context)
+        }
+        SmallAction("删除") {
+            ScheduleStore.deleteTask(context, task.id)
+            tasks = ScheduleStore.tasks(context)
+            selectedTaskId = tasks.firstOrNull()?.id ?: -1L
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SmallAction("立即执行") {
+            if (save(false)) {
+                val service = AutomationService.instance
+                val saved = ScheduleStore.task(context, task.id)
+                if (service == null) Toast.makeText(context, "先开无障碍", Toast.LENGTH_SHORT).show()
+                else if (saved != null) service.executeScheduledTask(saved)
+            }
+        }
+        SmallAction("配置标点") {
+            if (save(false)) {
+                val service = AutomationService.instance
+                if (service == null) {
+                    Toast.makeText(context, "先开无障碍", Toast.LENGTH_SHORT).show()
+                } else {
+                    service.startRecordingForSchedule(task.id, category, platform)
+                    Toast.makeText(context, "预定任务标点已开：全屏监控记录并模拟", Toast.LENGTH_LONG).show()
+                    if (link.isNotBlank()) {
+                        Thread {
+                            val result = LinkResolver.openVideoLinkDetailed(context, link)
+                            CoordStore.appendLog(context, "预定任务配置打开链接：成功=${result.success} 平台=${result.platform} 原因=${result.reason}")
+                        }.start()
+                    } else {
+                        launchPlatform(context, platform)
+                    }
+                }
+            }
+        }
+        SmallAction("打开平台") { launchPlatform(context, platform) }
+    }
+    Spacer(Modifier.height(10.dp))
+    Text("复制脚本夹到预定任务", color = MainText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        CoordCategory.values().forEach { item ->
+            Button(
+                onClick = { sourceCategory = item },
+                colors = ButtonDefaults.buttonColors(containerColor = if (sourceCategory == item) Accent else SurfaceColor, contentColor = Color.White),
+                shape = RoundedCornerShape(8.dp)
+            ) { Text(item.label, fontSize = 12.sp) }
+        }
+    }
+    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        PlatformRegistry.platforms.filter { it.supported }.forEach { info ->
+            Button(
+                onClick = { sourcePlatform = info.label },
+                colors = ButtonDefaults.buttonColors(containerColor = if (sourcePlatform == info.label) Accent else SurfaceColor, contentColor = Color.White),
+                shape = RoundedCornerShape(8.dp)
+            ) { Text(info.label, fontSize = 12.sp) }
+        }
+    }
+    val sourceFolder = CoordStore.selectedFolder(context, sourceCategory, sourcePlatform)
+    Text("来源：${CoordStore.scopeLabel(sourceCategory, sourcePlatform)}/${sourceFolder.name}", color = SubText, fontSize = 12.sp)
+    SmallAction("复制该脚本夹到任务") {
+        if (save(false)) {
+            val count = CoordStore.copyFolderStepsToSchedule(context, task.id, sourceFolder.id)
+            steps = CoordStore.loadScheduleSteps(context, task.id)
+            Toast.makeText(context, "已复制 $count 步到预定任务", Toast.LENGTH_SHORT).show()
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+    Text("预定任务点位：${steps.size} 步", color = MainText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+    if (steps.isEmpty()) Text("还没有点位。可以配置标点，或复制脚本夹。", color = SubText, fontSize = 13.sp)
+    steps.forEachIndexed { index, step ->
+        Card(colors = CardDefaults.cardColors(containerColor = SurfaceColor), shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Column(modifier = Modifier.padding(10.dp)) {
+                Text("${index + 1}. ${step.describe()}", color = MainText, fontSize = 13.sp)
+                TextButton(onClick = {
+                    val next = steps.toMutableList(); next.removeAt(index)
+                    CoordStore.saveScheduleSteps(context, task.id, next); steps = next
+                }) { Text("删除", fontSize = 12.sp) }
+            }
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SmallAction("加输入步") {
+            CoordStore.addScheduleStep(context, task.id, CoordStep(CoordStore.newId(), CoordStore.nextScheduleDefaultName(context, task.id), StepAction.INPUT))
+            steps = CoordStore.loadScheduleSteps(context, task.id)
+        }
+        SmallAction("加等待步") {
+            CoordStore.addScheduleStep(context, task.id, CoordStep(CoordStore.newId(), CoordStore.nextScheduleDefaultName(context, task.id), StepAction.WAIT, durationMs = 1000L))
+            steps = CoordStore.loadScheduleSteps(context, task.id)
+        }
+        SmallAction("清空点位") { CoordStore.saveScheduleSteps(context, task.id, emptyList()); steps = mutableListOf() }
+    }
+}
+
+private fun dayOffsetFromToday(triggerAtMillis: Long): Int {
+    val start = Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+    }
+    val target = Calendar.getInstance().apply {
+        timeInMillis = triggerAtMillis
+        set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+    }
+    val diff = ((target.timeInMillis - start.timeInMillis) / 86400000L).toInt()
+    return diff.coerceIn(0, 7)
+}
+
+private fun queryAttachmentInfo(context: Context, uri: Uri): Pair<String, Long> {
+    var name = uri.lastPathSegment.orEmpty()
+    var size = -1L
+    runCatching {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIndex >= 0) name = cursor.getString(nameIndex).orEmpty()
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) size = cursor.getLong(sizeIndex)
+            }
+        }
+    }
+    return name to size
+}
+
+private fun formatFileSize(size: Long): String {
+    if (size < 0) return "大小未知"
+    if (size < 1024) return "${size}B"
+    if (size < 1024 * 1024) return "${size / 1024}KB"
+    if (size < 1024 * 1024 * 1024) return "${size / (1024 * 1024)}MB"
+    return "${size / (1024 * 1024 * 1024)}GB"
 }
 
 @Composable
