@@ -154,7 +154,7 @@ object ScheduleStore {
     }
 
     fun formatTime(triggerAtMillis: Long): String =
-        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date(triggerAtMillis))
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date(triggerAtMillis))
 
     fun countdownText(triggerAtMillis: Long, nowMillis: Long = System.currentTimeMillis()): String {
         val diff = triggerAtMillis - nowMillis

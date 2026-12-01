@@ -471,12 +471,30 @@ class AutomationService : AccessibilityService() {
         }
     }
 
+    private fun copyCommentToClipboardBeforeOpen(category: CoordCategory, platform: String) {
+        if (category != CoordCategory.COMMENT) return
+        val text = executionTextOverride ?: CoordStore.text(this, category, platform)
+        if (text.isBlank()) {
+            CoordStore.appendLog(this, "评论内容为空，打开平台前未复制到剪贴板")
+            return
+        }
+        runCatching {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("comment", text))
+        }.onSuccess {
+            CoordStore.appendLog(this, "评论内容已复制到剪贴板（打开平台前）")
+        }.onFailure {
+            CoordStore.appendLog(this, "评论内容复制到剪贴板失败：${it.javaClass.simpleName} ${it.message}")
+        }
+    }
+
     private fun openTargetThenRun(
         category: CoordCategory,
         platform: String,
         folder: ScriptFolder,
         steps: List<CoordStep>
     ) {
+        copyCommentToClipboardBeforeOpen(category, platform)
         val link = executionLinkOverride ?: if (category == CoordCategory.PUBLISH) {
             ""
         } else {

@@ -131,6 +131,7 @@ class CoordEngineTest {
     fun exactAlarmStatusText_isExplicit() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertTrue(ScheduleManager.exactAlarmStatusText(context).contains("系统闹钟"))
+        assertTrue(ScheduleStore.formatTime(0L).matches(Regex("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}")))
     }
 
     @Test

@@ -577,6 +577,7 @@ private fun SchedulePage(context: Context, refresh: Int, bump: () -> Unit) {
     var dayOffset by remember(task.id) { mutableStateOf(dayOffsetFromToday(task.triggerAtMillis)) }
     var hour by remember(task.id) { mutableStateOf(Calendar.getInstance().apply { timeInMillis = task.triggerAtMillis }.get(Calendar.HOUR_OF_DAY)) }
     var minute by remember(task.id) { mutableStateOf(Calendar.getInstance().apply { timeInMillis = task.triggerAtMillis }.get(Calendar.MINUTE)) }
+    var second by remember(task.id) { mutableStateOf(Calendar.getInstance().apply { timeInMillis = task.triggerAtMillis }.get(Calendar.SECOND)) }
     var text by remember(task.id) { mutableStateOf(task.text) }
     var link by remember(task.id) { mutableStateOf(task.link) }
     var repeat by remember(task.id) { mutableStateOf(task.repeatCount) }
@@ -593,7 +594,7 @@ private fun SchedulePage(context: Context, refresh: Int, bump: () -> Unit) {
         cal.add(Calendar.DAY_OF_YEAR, dayOffset)
         cal.set(Calendar.HOUR_OF_DAY, hour)
         cal.set(Calendar.MINUTE, minute)
-        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.SECOND, second)
         cal.set(Calendar.MILLISECOND, 0)
         return cal.timeInMillis
     }
@@ -677,7 +678,9 @@ private fun SchedulePage(context: Context, refresh: Int, bump: () -> Unit) {
         SmallAction("时+") { hour = (hour + 1) % 24 }
         SmallAction("分-") { minute = (minute - 5 + 60) % 60 }
         SmallAction("分+") { minute = (minute + 5) % 60 }
-        Text(String.format("%02d:%02d", hour, minute), color = MainText, fontSize = 13.sp)
+        SmallAction("秒-") { second = (second - 1 + 60) % 60 }
+        SmallAction("秒+") { second = (second + 1) % 60 }
+        Text(String.format("%02d:%02d:%02d", hour, minute, second), color = MainText, fontSize = 13.sp)
     }
     Spacer(Modifier.height(8.dp))
     OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text(category.textLabel) }, modifier = Modifier.fillMaxWidth())
