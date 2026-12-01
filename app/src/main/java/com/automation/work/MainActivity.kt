@@ -676,8 +676,8 @@ private fun SchedulePage(context: Context, refresh: Int, bump: () -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         SmallAction("时-") { hour = (hour - 1 + 24) % 24 }
         SmallAction("时+") { hour = (hour + 1) % 24 }
-        SmallAction("分-") { minute = (minute - 5 + 60) % 60 }
-        SmallAction("分+") { minute = (minute + 5) % 60 }
+        SmallAction("分-") { minute = (minute - 1 + 60) % 60 }
+        SmallAction("分+") { minute = (minute + 1) % 60 }
         SmallAction("秒-") { second = (second - 1 + 60) % 60 }
         SmallAction("秒+") { second = (second + 1) % 60 }
         Text(String.format("%02d:%02d:%02d", hour, minute, second), color = MainText, fontSize = 13.sp)

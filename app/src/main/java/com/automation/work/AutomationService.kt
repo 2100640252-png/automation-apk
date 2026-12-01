@@ -270,7 +270,7 @@ class AutomationService : AccessibilityService() {
             lastForegroundPackage = pkg
         }
         val category = recordingCategory ?: return
-        if (captureView != null) return
+        if (captureView != null || captureReplaying) return
         if (pkg == packageName) return
         val isClick = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
         val isLong = event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED
@@ -314,8 +314,8 @@ class AutomationService : AccessibilityService() {
         recordingPlatform = platform
         recordingScheduleTaskId = scheduleTaskId
         CoordStore.setPlatform(this, category, platform)
-        statusLine = "全屏标点监控中：${CoordStore.scopeLabel(category, platform)}，滑动点击会被记录并模拟"
-        CoordStore.appendLog(this, "开始标点：${CoordStore.scopeLabel(category, platform)} 全屏监控已开，捕获点击/滑动/长按轨迹并立即模拟${if (scheduleTaskId != null) "（预定任务配置）" else ""}")
+        statusLine = "全屏标点监控中：${CoordStore.scopeLabel(category, platform)}，记录后立即派发触摸到平台"
+        CoordStore.appendLog(this, "开始标点：${CoordStore.scopeLabel(category, platform)} 全屏监控已开，记录点击/滑动/长按后撤下记录层并派发触摸到平台${if (scheduleTaskId != null) "（预定任务配置）" else ""}")
         showCaptureOverlay()
         updatePanelStatus()
         notifyState()
@@ -495,16 +495,26 @@ class AutomationService : AccessibilityService() {
         steps: List<CoordStep>
     ) {
         copyCommentToClipboardBeforeOpen(category, platform)
-        val link = executionLinkOverride ?: if (category == CoordCategory.PUBLISH) {
+        val platformOnly = platform == "QQ" || platform == "微信/视频号"
+        val link = if (platformOnly) {
             ""
         } else {
-            CoordStore.currentLink(this, category, platform).orEmpty()
+            executionLinkOverride ?: if (category == CoordCategory.PUBLISH) {
+                ""
+            } else {
+                CoordStore.currentLink(this, category, platform).orEmpty()
+            }
         }
-        statusLine = if (link.isBlank()) "执行准备：打开$platform" else "执行准备：打开当前链接"
+        if (platformOnly) {
+            CoordStore.appendLog(this, "QQ/微信执行：只打开平台，跳过链接和附件打开，直接执行配置点位")
+        }
+        statusLine = if (platformOnly) "执行准备：只打开$platform" else if (link.isBlank()) "执行准备：打开$platform" else "执行准备：打开当前链接"
         updatePanelStatus()
         notifyState()
         Thread {
-            val result = if (executionAttachmentUri.isNotBlank()) {
+            val result = if (platformOnly) {
+                launchPlatformForExecution(platform)
+            } else if (executionAttachmentUri.isNotBlank()) {
                 openAttachmentForExecution(platform)
             } else if (link.isBlank()) {
                 launchPlatformForExecution(platform)
@@ -933,29 +943,35 @@ class AutomationService : AccessibilityService() {
             .addStroke(GestureDescription.StrokeDescription(path, 0L, step.durationMs.coerceAtLeast(90L)))
             .build()
         captureReplaying = true
-        setCaptureVisible(false)
-        val dispatched = dispatchGesture(
-            gesture,
-            object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription?) {
-                    captureReplaying = false
-                    setCaptureVisible(recordingCategory != null)
-                    CoordStore.appendLog(this@AutomationService, "标点模拟已派发：${step.describe()}")
-                }
+        removeCaptureOverlay()
+        mainHandler.postDelayed({
+            if (recordingCategory == null) {
+                captureReplaying = false
+                return@postDelayed
+            }
+            val dispatched = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        captureReplaying = false
+                        if (recordingCategory != null) showCaptureOverlay()
+                        CoordStore.appendLog(this@AutomationService, "标点触摸已派发到平台：${step.describe()}")
+                    }
 
-                override fun onCancelled(gestureDescription: GestureDescription?) {
-                    captureReplaying = false
-                    setCaptureVisible(recordingCategory != null)
-                    CoordStore.appendLog(this@AutomationService, "标点模拟失败：手势被系统取消，${step.describe()}")
-                }
-            },
-            mainHandler
-        )
-        if (!dispatched) {
-            captureReplaying = false
-            setCaptureVisible(recordingCategory != null)
-            CoordStore.appendLog(this, "标点模拟失败：手势派发被系统拒绝，${step.describe()}")
-        }
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        captureReplaying = false
+                        if (recordingCategory != null) showCaptureOverlay()
+                        CoordStore.appendLog(this@AutomationService, "标点触摸失败：手势被系统取消，${step.describe()}")
+                    }
+                },
+                mainHandler
+            )
+            if (!dispatched) {
+                captureReplaying = false
+                if (recordingCategory != null) showCaptureOverlay()
+                CoordStore.appendLog(this, "标点触摸失败：手势派发被系统拒绝，${step.describe()}")
+            }
+        }, 150L)
     }
 
     private fun setCaptureVisible(visible: Boolean) {
