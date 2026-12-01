@@ -207,14 +207,34 @@ class AutomationService : AccessibilityService() {
     private fun startScheduleMonitor() {
         if (scheduleMonitorRunning) return
         scheduleMonitorRunning = true
-        CoordStore.appendLog(this, "预定任务监测已移到无障碍服务：倒计时期间检查控制状态")
-        mainHandler.postDelayed({ runScheduleMonitor() }, 5000L)
+        CoordStore.appendLog(this, "预定任务监测已移到无障碍服务：系统闹钟触发，服务每秒兜底检查到点任务")
+        mainHandler.postDelayed({ runScheduleMonitor() }, 1000L)
     }
 
     private fun runScheduleMonitor() {
         if (!scheduleMonitorRunning) return
         val now = System.currentTimeMillis()
-        val futureTasks = ScheduleStore.tasks(this).filter { it.enabled && it.triggerAtMillis > now }
+        val tasks = ScheduleStore.tasks(this).filter { it.enabled }
+        val dueTasks = tasks.filter {
+            it.triggerAtMillis <= now &&
+                !it.status.startsWith("到点执行中") &&
+                !it.status.startsWith("已执行") &&
+                !it.status.startsWith("执行失败")
+        }.sortedBy { it.triggerAtMillis }
+        if (dueTasks.isNotEmpty()) {
+            if (!executing) {
+                val due = dueTasks.first()
+                CoordStore.appendLog(this, "服务兜底触发预定任务：${due.name} ${ScheduleStore.formatTime(due.triggerAtMillis)}")
+                executeScheduledTask(due)
+            } else {
+                dueTasks.forEach {
+                    if (!it.status.startsWith("等待执行")) {
+                        ScheduleStore.updateStatus(this, it.id, "等待执行", "已有任务执行中，排队等待")
+                    }
+                }
+            }
+        }
+        val futureTasks = tasks.filter { it.triggerAtMillis > now }
         if (futureTasks.isNotEmpty()) {
             val power = getSystemService(Context.POWER_SERVICE) as PowerManager
             val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
@@ -224,11 +244,10 @@ class AutomationService : AccessibilityService() {
             } else {
                 scheduleControlMissCount = 0
             }
-            val exactAllowed = ScheduleManager.exactAlarmAllowed(this)
-            val warning = when {
-                scheduleControlMissCount >= 2 -> "倒计时期间无法控制手机：屏幕未亮、已锁屏或前台未知"
-                !exactAllowed -> "倒计时期间未获精确闹钟权限，触发可能延迟"
-                else -> ""
+            val warning = if (scheduleControlMissCount >= 10) {
+                "倒计时期间无法控制手机：屏幕未亮、已锁屏或前台未知"
+            } else {
+                ""
             }
             if (warning.isNotBlank() && now - lastScheduleWarningAt >= 20000L) {
                 lastScheduleWarningAt = now
@@ -240,7 +259,7 @@ class AutomationService : AccessibilityService() {
         } else {
             scheduleControlMissCount = 0
         }
-        mainHandler.postDelayed({ runScheduleMonitor() }, 5000L)
+        mainHandler.postDelayed({ runScheduleMonitor() }, 1000L)
     }
 
     // ---------------- 标记记录 ----------------
@@ -360,8 +379,8 @@ class AutomationService : AccessibilityService() {
 
     fun executeScheduledTask(task: ScheduledTask) {
         if (executing) {
-            ScheduleStore.updateStatus(this, task.id, "执行失败", "已有执行进行中", enabled = false)
-            ScheduleManager.vibrateWarning(this, "预定任务执行失败：已有执行进行中")
+            ScheduleStore.updateStatus(this, task.id, "等待执行", "已有任务执行中，排队等待", enabled = true)
+            CoordStore.appendLog(this, "预定任务排队等待：${task.name}，已有任务执行中")
             return
         }
         val platform = CoordStore.canonicalPlatform(task.platform)
@@ -389,6 +408,7 @@ class AutomationService : AccessibilityService() {
         executing = true
         executionCancelled = false
         executionExpectedPackage = expectedPackage
+        ScheduleStore.updateStatus(this, task.id, "到点执行中", "预定时间 ${ScheduleStore.formatTime(task.triggerAtMillis)}")
         statusLine = "预定任务执行：${task.name}"
         CoordStore.appendLog(this, "预定任务到点执行：${task.name} ${CoordStore.scopeLabel(task.category, platform)} 共 ${steps.size} 步，附件=${task.attachmentName.ifBlank { "无" }}")
         hidePanel()

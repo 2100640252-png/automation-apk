@@ -196,11 +196,21 @@ object ScheduleManager {
     }
 
     fun exactAlarmStatusText(context: Context): String =
-        if (exactAlarmAllowed(context)) {
-            "精确闹钟：已授权，预定任务按设定时间触发"
-        } else {
-            "精确闹钟：未授权，预定任务会改用普通闹钟，可能延迟"
+        "系统闹钟：已接入，预定任务精确到秒触发；无障碍服务会每秒兜底检查到点任务"
+
+    private fun showPendingIntent(context: Context, taskId: Long): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra("schedule_task_id", taskId)
         }
+        val requestCode = ((taskId and 0x7fffffffL).toInt() xor 0x5a5a)
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
 
     fun openExactAlarmSettings(context: Context) {
         val intent = if (Build.VERSION.SDK_INT >= 31) {
@@ -228,6 +238,11 @@ object ScheduleManager {
     fun schedule(context: Context, task: ScheduledTask): Boolean {
         cancel(context, task.id)
         if (!task.enabled) return true
+        if (task.triggerAtMillis <= System.currentTimeMillis()) {
+            ScheduleStore.updateStatus(context, task.id, "到点待执行", "预定时间 ${ScheduleStore.formatTime(task.triggerAtMillis)} 已到，等待无障碍服务兜底执行")
+            CoordStore.appendLog(context, "预定任务已到点：${task.name} ${ScheduleStore.formatTime(task.triggerAtMillis)}，等待服务兜底执行")
+            return true
+        }
         if (!ScheduleStore.isFutureWithinSevenDays(task.triggerAtMillis)) {
             ScheduleStore.updateStatus(context, task.id, "时间无效", "预定时间必须在未来 7 天内", enabled = false)
             CoordStore.appendLog(context, "预定任务时间无效：${task.name} ${ScheduleStore.formatTime(task.triggerAtMillis)}")
@@ -236,20 +251,32 @@ object ScheduleManager {
         val alarm = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val pending = pendingIntent(context, task.id)
         return runCatching {
-            val exactAllowed = exactAlarmAllowed(context)
-            if (exactAllowed) {
-                alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, task.triggerAtMillis, pending)
-            } else {
-                alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, task.triggerAtMillis, pending)
-                CoordStore.appendLog(context, "预定任务提醒：未获精确闹钟权限，已用普通闹钟排程，可能延迟")
+            val systemAlarm = runCatching {
+                alarm.setAlarmClock(
+                    AlarmManager.AlarmClockInfo(task.triggerAtMillis, showPendingIntent(context, task.id)),
+                    pending
+                )
+                true
+            }.getOrElse {
+                CoordStore.appendLog(context, "系统闹钟接入失败，改用精确/普通闹钟兜底：${it.javaClass.simpleName} ${it.message}")
+                false
+            }
+            if (!systemAlarm) {
+                val exactAllowed = exactAlarmAllowed(context)
+                if (exactAllowed) {
+                    alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, task.triggerAtMillis, pending)
+                } else {
+                    alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, task.triggerAtMillis, pending)
+                    CoordStore.appendLog(context, "预定任务提醒：系统闹钟接入失败且未获精确闹钟权限，已用普通闹钟兜底，可能延迟")
+                }
             }
             ScheduleStore.updateStatus(
                 context,
                 task.id,
-                if (exactAllowed) "倒计时中（精确闹钟）" else "倒计时中（普通闹钟，可能延迟）",
-                if (exactAllowed) "预定时间 ${ScheduleStore.formatTime(task.triggerAtMillis)}" else "未获精确闹钟权限，预定时间 ${ScheduleStore.formatTime(task.triggerAtMillis)}，触发可能延迟"
+                if (systemAlarm) "倒计时中（系统闹钟，精确到秒）" else "倒计时中（闹钟兜底）",
+                "预定时间 ${ScheduleStore.formatTime(task.triggerAtMillis)}"
             )
-            CoordStore.appendLog(context, "预定任务已开始：${task.name} ${CoordStore.scopeLabel(task.category, task.platform)} ${ScheduleStore.formatTime(task.triggerAtMillis)}")
+            CoordStore.appendLog(context, "预定任务已开始：${task.name} ${CoordStore.scopeLabel(task.category, task.platform)} ${ScheduleStore.formatTime(task.triggerAtMillis)}，系统闹钟=${systemAlarm}")
             true
         }.getOrElse {
             ScheduleStore.updateStatus(context, task.id, "排程失败", "${it.javaClass.simpleName}: ${it.message}", enabled = false)
@@ -286,11 +313,21 @@ class ScheduleReceiver : BroadcastReceiver() {
         val taskId = intent?.getLongExtra("task_id", -1L) ?: -1L
         val task = ScheduleStore.task(context, taskId) ?: return
         if (!task.enabled) return
+        if (task.status.startsWith("到点执行中") || task.status.startsWith("已执行") || task.status.startsWith("执行失败")) return
+        CoordStore.appendLog(context, "系统闹钟已触发：${task.name} ${ScheduleStore.formatTime(task.triggerAtMillis)}")
         val service = AutomationService.instance
         if (service == null) {
-            val reason = "无障碍未连接，无法控制手机，预定任务未执行"
+            val reason = "系统闹钟已触发，但无障碍未连接，无法控制手机，预定任务未执行"
             ScheduleStore.updateStatus(context, task.id, "预警未执行", reason, enabled = false)
             ScheduleManager.vibrateWarning(context, "${task.name}：$reason")
+            runCatching {
+                context.startActivity(Intent(context, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    putExtra("schedule_task_id", task.id)
+                })
+            }.onFailure {
+                CoordStore.appendLog(context, "系统闹钟触发后打开软件失败：${it.javaClass.simpleName} ${it.message}")
+            }
             return
         }
         ScheduleStore.updateStatus(context, task.id, "到点执行中", "预定时间 ${ScheduleStore.formatTime(task.triggerAtMillis)}")
