@@ -5,7 +5,9 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.app.KeyguardManager
 import android.content.Intent
+import android.os.PowerManager
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -111,6 +113,9 @@ class AutomationService : AccessibilityService() {
     private var executionExpectedPackage: String = ""
     private var lastForegroundPackage: String = ""
     private var executionCancelled = false
+    private var scheduleMonitorRunning = false
+    private var lastScheduleWarningAt = 0L
+    private var scheduleControlMissCount = 0
 
     private fun currentForegroundPackage(): String {
         val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull().orEmpty()
@@ -175,11 +180,21 @@ class AutomationService : AccessibilityService() {
         statusLine = "无障碍已连接，悬浮窗就绪"
         CoordStore.appendLog(this, "无障碍已连接：坐标引擎就绪")
         ScheduleManager.scheduleAll(this)
+        startScheduleMonitor()
         showChip()
         notifyState()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        val now = System.currentTimeMillis()
+        val futureTasks = ScheduleStore.tasks(this).filter { it.enabled && it.triggerAtMillis > now }
+        if (futureTasks.isNotEmpty()) {
+            ScheduleManager.vibrateWarning(this, "倒计时期间无障碍已关闭，无法控制手机")
+            futureTasks.forEach {
+                ScheduleStore.updateStatus(this, it.id, "预警：无障碍已关闭", "倒计时期间无障碍已关闭，无法控制手机")
+            }
+        }
+        scheduleMonitorRunning = false
         removeAllOverlays()
         instance = null
         statusLine = "无障碍未连接"
@@ -188,6 +203,45 @@ class AutomationService : AccessibilityService() {
     }
 
     override fun onInterrupt() {}
+
+    private fun startScheduleMonitor() {
+        if (scheduleMonitorRunning) return
+        scheduleMonitorRunning = true
+        CoordStore.appendLog(this, "预定任务监测已移到无障碍服务：倒计时期间检查控制状态")
+        mainHandler.postDelayed({ runScheduleMonitor() }, 5000L)
+    }
+
+    private fun runScheduleMonitor() {
+        if (!scheduleMonitorRunning) return
+        val now = System.currentTimeMillis()
+        val futureTasks = ScheduleStore.tasks(this).filter { it.enabled && it.triggerAtMillis > now }
+        if (futureTasks.isNotEmpty()) {
+            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            val controlReady = power.isInteractive && !keyguard.isKeyguardLocked && currentForegroundPackage().isNotBlank()
+            if (!controlReady) {
+                scheduleControlMissCount++
+            } else {
+                scheduleControlMissCount = 0
+            }
+            val exactAllowed = ScheduleManager.exactAlarmAllowed(this)
+            val warning = when {
+                scheduleControlMissCount >= 2 -> "倒计时期间无法控制手机：屏幕未亮、已锁屏或前台未知"
+                !exactAllowed -> "倒计时期间未获精确闹钟权限，触发可能延迟"
+                else -> ""
+            }
+            if (warning.isNotBlank() && now - lastScheduleWarningAt >= 20000L) {
+                lastScheduleWarningAt = now
+                ScheduleManager.vibrateWarning(this, warning)
+                futureTasks.forEach {
+                    ScheduleStore.updateStatus(this, it.id, "预警：$warning", warning)
+                }
+            }
+        } else {
+            scheduleControlMissCount = 0
+        }
+        mainHandler.postDelayed({ runScheduleMonitor() }, 5000L)
+    }
 
     // ---------------- 标记记录 ----------------
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

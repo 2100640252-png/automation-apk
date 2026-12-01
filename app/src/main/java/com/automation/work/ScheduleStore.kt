@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.VibrationEffect
+import android.net.Uri
 import android.os.Vibrator
+import android.provider.Settings
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -187,6 +189,42 @@ object ScheduleManager {
         )
     }
 
+    fun exactAlarmAllowed(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < 31) return true
+        val alarm = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        return alarm.canScheduleExactAlarms()
+    }
+
+    fun exactAlarmStatusText(context: Context): String =
+        if (exactAlarmAllowed(context)) {
+            "精确闹钟：已授权，预定任务按设定时间触发"
+        } else {
+            "精确闹钟：未授权，预定任务会改用普通闹钟，可能延迟"
+        }
+
+    fun openExactAlarmSettings(context: Context) {
+        val intent = if (Build.VERSION.SDK_INT >= 31) {
+            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        runCatching { context.startActivity(intent) }.onFailure {
+            CoordStore.appendLog(context, "打开精确闹钟授权页失败：${it.javaClass.simpleName} ${it.message}")
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            }
+        }
+    }
+
     fun schedule(context: Context, task: ScheduledTask): Boolean {
         cancel(context, task.id)
         if (!task.enabled) return true
@@ -198,14 +236,19 @@ object ScheduleManager {
         val alarm = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val pending = pendingIntent(context, task.id)
         return runCatching {
-            val exactAllowed = Build.VERSION.SDK_INT < 31 || alarm.canScheduleExactAlarms()
+            val exactAllowed = exactAlarmAllowed(context)
             if (exactAllowed) {
                 alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, task.triggerAtMillis, pending)
             } else {
                 alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, task.triggerAtMillis, pending)
                 CoordStore.appendLog(context, "预定任务提醒：未获精确闹钟权限，已用普通闹钟排程，可能延迟")
             }
-            ScheduleStore.updateStatus(context, task.id, "倒计时中", "预定时间 ${ScheduleStore.formatTime(task.triggerAtMillis)}")
+            ScheduleStore.updateStatus(
+                context,
+                task.id,
+                if (exactAllowed) "倒计时中（精确闹钟）" else "倒计时中（普通闹钟，可能延迟）",
+                if (exactAllowed) "预定时间 ${ScheduleStore.formatTime(task.triggerAtMillis)}" else "未获精确闹钟权限，预定时间 ${ScheduleStore.formatTime(task.triggerAtMillis)}，触发可能延迟"
+            )
             CoordStore.appendLog(context, "预定任务已开始：${task.name} ${CoordStore.scopeLabel(task.category, task.platform)} ${ScheduleStore.formatTime(task.triggerAtMillis)}")
             true
         }.getOrElse {

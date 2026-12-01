@@ -97,16 +97,9 @@ private fun AppScreen() {
     var tab by remember { mutableIntStateOf(0) }
     var refresh by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
-        var lastScheduleWarningAt = 0L
         while (true) {
             delay(1000)
             refresh++
-            val now = System.currentTimeMillis()
-            val hasFutureSchedule = ScheduleStore.tasks(context).any { it.enabled && it.triggerAtMillis > now }
-            if (hasFutureSchedule && !AutomationService.isConnected() && now - lastScheduleWarningAt >= 20000L) {
-                lastScheduleWarningAt = now
-                ScheduleManager.vibrateWarning(context, "倒计时期间无障碍未连接，无法控制手机")
-            }
         }
     }
     Column(
@@ -537,6 +530,10 @@ private fun SchedulePage(context: Context, refresh: Int, bump: () -> Unit) {
 
     Text("预定任务", color = MainText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
     Text("一个任务只属于一个窗口和一个平台；可同时设置多个任务一起倒计时。", color = SubText, fontSize = 13.sp)
+    Text(ScheduleManager.exactAlarmStatusText(context), color = if (ScheduleManager.exactAlarmAllowed(context)) Accent else Color(0xFFF87171), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+    if (!ScheduleManager.exactAlarmAllowed(context)) {
+        SmallAction("打开闹钟和提醒权限") { ScheduleManager.openExactAlarmSettings(context) }
+    }
     Spacer(Modifier.height(8.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         SmallAction("新建预定任务") {

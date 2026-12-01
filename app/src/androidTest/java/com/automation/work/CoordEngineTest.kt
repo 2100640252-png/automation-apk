@@ -128,6 +128,12 @@ class CoordEngineTest {
     }
 
     @Test
+    fun exactAlarmStatusText_isExplicit() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertTrue(ScheduleManager.exactAlarmStatusText(context).contains("精确闹钟"))
+    }
+
+    @Test
     fun platformRegistry_routesDouyin() {
         assertEquals("com.ss.android.ugc.aweme", PlatformRegistry.packageFor("抖音"))
         assertEquals("com.smile.gifmaker", PlatformRegistry.packageFor("快手"))
