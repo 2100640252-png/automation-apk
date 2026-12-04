@@ -35,13 +35,17 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-release
-          path: app/build/outputs/apk/release/app-release.apk
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            responder/build/outputs/apk/release/responder-release.apk
       - name: Publish APK as Release asset
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v2.0.${{ github.run_number }}
           name: 自动化工作 APK v2.0.${{ github.run_number }}
-          files: app/build/outputs/apk/release/app-release.apk
+          files: |
+            app/build/outputs/apk/release/app-release.apk
+            responder/build/outputs/apk/release/responder-release.apk
           fail_on_unmatched_files: true
   emulator-test:
     runs-on: ubuntu-latest
