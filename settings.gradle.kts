@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "automation-work"
-include(":app")
+include(":app", ":responder")

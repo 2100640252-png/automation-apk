@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 与自动化同签名时可互发签名权限广播；响应器只捕捉点位，不点击、不发送。 -->
+    <uses-permission android:name="com.automation.work.permission.ASSISTANT_COMMAND" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+    <queries>
+        <package android:name="com.automation.work" />
+        <package android:name="com.ss.android.ugc.aweme" />
+        <package android:name="com.smile.gifmaker" />
+        <package android:name="com.xingin.xhs" />
+        <package android:name="com.bilibili.app.in" />
+    </queries>
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="响应器"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.ResponseCapture">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.ResponseCapture">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".CaptureService"
+            android:exported="false"
+            android:label="响应器捕捉服务"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <receiver
+            android:name=".CaptureReceiver"
+            android:exported="true"
+            android:permission="com.automation.work.permission.ASSISTANT_COMMAND">
+            <intent-filter>
+                <action android:name="com.response.capture.CAPTURE_STEP" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
