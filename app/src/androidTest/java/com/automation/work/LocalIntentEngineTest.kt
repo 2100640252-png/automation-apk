@@ -121,6 +121,44 @@ class LocalIntentEngineTest {
     }
 
     @Test
+    fun complexMessageForms_parse() {
+        val english = LocalIntentEngine.parse("微信给John Smith说Hello")
+        assertEquals(AssistantIntentType.MESSAGE, english.type)
+        assertEquals("微信/视频号", english.platformLabel)
+        assertEquals("John Smith", english.recipient)
+        assertEquals("Hello", english.message)
+        assertTrue(english.executable)
+
+        val opened = LocalIntentEngine.parse("打开微信给John发消息明天见")
+        assertEquals(AssistantIntentType.MESSAGE, opened.type)
+        assertEquals("John", opened.recipient)
+        assertEquals("明天见", opened.message)
+
+        val polite = LocalIntentEngine.parse("帮我用微信给Alice_01发送：开会了")
+        assertEquals(AssistantIntentType.MESSAGE, polite.type)
+        assertEquals("Alice_01", polite.recipient)
+        assertEquals("开会了", polite.message)
+
+        val found = LocalIntentEngine.parse("在微信里找到Bob给他发消息你好")
+        assertEquals(AssistantIntentType.MESSAGE, found.type)
+        assertEquals("Bob", found.recipient)
+        assertEquals("你好", found.message)
+
+        val qqEnglish = LocalIntentEngine.parse("QQ给John123发消息Hi there")
+        assertEquals(AssistantIntentType.MESSAGE, qqEnglish.type)
+        assertEquals("QQ", qqEnglish.platformLabel)
+        assertEquals("John123", qqEnglish.recipient)
+        assertEquals("Hi there", qqEnglish.message)
+    }
+
+    @Test
+    fun chainedSearch_parses() {
+        val parsed = LocalIntentEngine.parse("打开百度，然后搜索天气")
+        assertEquals(AssistantIntentType.BAIDU_SEARCH, parsed.type)
+        assertEquals("天气", parsed.query)
+    }
+
+    @Test
     fun selfTest_allPass() {
         val lines = LocalIntentEngine.selfTest()
         assertTrue(lines.isNotEmpty())

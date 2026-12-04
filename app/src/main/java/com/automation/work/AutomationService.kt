@@ -779,6 +779,7 @@ class AutomationService : AccessibilityService() {
         }
         val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         if (ok) {
+            if (assistantActive && category == CoordCategory.ASSISTANT_MESSAGE) assistantInputSeen++
             CoordStore.appendLog(this, "第${index + 1}步已输入文字：${step.name}")
             mainHandler.postDelayed({ runStep(category, platform, steps, index + 1, cycle, repeat) }, step.delayAfterMs.coerceAtLeast(100L))
         } else {
@@ -786,6 +787,7 @@ class AutomationService : AccessibilityService() {
             clipboard.setPrimaryClip(ClipData.newPlainText("automation", text))
             val pasted = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             if (pasted) {
+                if (assistantActive && category == CoordCategory.ASSISTANT_MESSAGE) assistantInputSeen++
                 CoordStore.appendLog(this, "第${index + 1}步已粘贴文字：${step.name}")
                 mainHandler.postDelayed({ runStep(category, platform, steps, index + 1, cycle, repeat) }, step.delayAfterMs.coerceAtLeast(100L))
             } else {
@@ -1118,8 +1120,9 @@ class AutomationService : AccessibilityService() {
     }
 
     private fun resolveAssistantMessageInput(step: CoordStep): String {
+        // 只读当前序号、不在此递增：重试同一输入步时不会误把发送人槽位消费掉；
+        // 递增发生在 runInputStep 写入成功之后。v2 消息链按阶段显式传文字，不走这里。
         val seenIndex = assistantInputSeen
-        assistantInputSeen++
         return if (step.inputTemplate.isNotBlank()) {
             val resolved = step.inputTemplate
                 .replace("{{recipient}}", assistantRecipient)
@@ -1135,35 +1138,196 @@ class AutomationService : AccessibilityService() {
         }
     }
 
-    private fun assistantMessageMissingStep(platform: String, steps: List<CoordStep>): String? {
-        if (steps.isEmpty()) {
-            return "助手消息点位缺失：$platform 助手消息 窗口未标点；下一步：在自动化工作 助手消息 窗口选$platform 开始标点，依次标搜索框、输入发送人、点联系人、输入消息、点发送"
-        }
-        val inputIndexes = steps.indices.filter { steps[it].action == StepAction.INPUT }
-        var recipientInputIndex = -1
-        var messageInputIndex = -1
-        inputIndexes.forEachIndexed { order, stepIndex ->
-            val template = steps[stepIndex].inputTemplate
-            if (template.contains("{{recipient}}")) recipientInputIndex = stepIndex
-            if (template.contains("{{message}}")) messageInputIndex = stepIndex
-            if (template.isBlank()) {
-                if (order == 0 && recipientInputIndex < 0) recipientInputIndex = stepIndex
-                if (order >= 1 && messageInputIndex < 0) messageInputIndex = stepIndex
+    // ---------------- 助手消息链 v2：找联系人带校验，不盲点 ----------------
+    private data class VisibleNodeText(
+        val text: String,
+        val bounds: Rect,
+        val tapBounds: Rect,
+        val editable: Boolean
+    )
+
+    private fun collectVisibleNodeTexts(): List<VisibleNodeText> {
+        val result = mutableListOf<VisibleNodeText>()
+        val root = rootInActiveWindow ?: return result
+        if ((root.packageName?.toString() ?: "") == packageName) return result
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(root)
+        var visited = 0
+        while (stack.isNotEmpty() && visited < 800) {
+            val node = stack.removeLast()
+            visited++
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val label = if (text.isNotBlank()) text else desc
+            if (label.isNotBlank()) {
+                val bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                if (!bounds.isEmpty) {
+                    var tapBounds = bounds
+                    if (!node.isClickable) {
+                        var parent = node.parent
+                        var hops = 0
+                        while (parent != null && hops < 4) {
+                            if (parent.isClickable) {
+                                val parentBounds = Rect()
+                                parent.getBoundsInScreen(parentBounds)
+                                if (!parentBounds.isEmpty) tapBounds = parentBounds
+                                break
+                            }
+                            parent = parent.parent
+                            hops++
+                        }
+                    }
+                    result.add(VisibleNodeText(label, bounds, tapBounds, node.isEditable))
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { stack.add(it) }
             }
         }
-        if (recipientInputIndex < 0) {
-            return "助手消息点位缺失：$platform 助手消息 窗口缺少输入发送人步；下一步：在自动化工作 助手消息/$platform 补一个输入步，模板填 {{recipient}}"
-        }
-        if (messageInputIndex < 0) {
-            return "助手消息点位缺失：$platform 助手消息 窗口缺少输入消息步；下一步：在自动化工作 助手消息/$platform 再补一个输入步，模板填 {{message}}"
-        }
-        val hasSendTap = steps.drop(messageInputIndex + 1).any {
-            it.action == StepAction.TAP || it.action == StepAction.LONG_PRESS
-        }
-        if (!hasSendTap) {
-            return "助手消息点位缺失：$platform 助手消息 窗口缺少发送点击步；下一步：在输入消息步后面补标发送按钮的点击"
+        return result
+    }
+
+    private fun visibleOutsideSample(limit: Int = 8): String {
+        val texts = collectVisibleNodeTexts()
+            .filter { !it.editable }
+            .map { it.text.replace(Regex("\\s+"), " ").take(40) }
+            .distinct()
+            .take(limit)
+        return if (texts.isEmpty()) "无可见文字" else texts.joinToString("、")
+    }
+
+    private fun findEditableNode(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        if ((root.packageName?.toString() ?: "") == packageName) return null
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && focused.isEditable) return focused
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(root)
+        var visited = 0
+        while (stack.isNotEmpty() && visited < 800) {
+            val node = stack.removeLast()
+            visited++
+            if (node.isEditable) {
+                val bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                if (!bounds.isEmpty) return node
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { stack.add(it) }
+            }
         }
         return null
+    }
+
+    private fun currentInputText(): String {
+        val node = findEditableNode() ?: return ""
+        return node.text?.toString()?.trim().orEmpty()
+    }
+
+    private fun tapAtPoint(xPx: Float, yPx: Float, onDone: () -> Unit, onFail: (String) -> Unit) {
+        if (executionCancelled) return
+        val path = Path().apply {
+            moveTo(xPx, yPx)
+            lineTo(xPx + 1f, yPx + 1f)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 90L))
+            .build()
+        setOverlaysTouchable(false)
+        val dispatched = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    setOverlaysTouchable(true)
+                    onDone()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    setOverlaysTouchable(true)
+                    onFail("系统取消了手势派发")
+                }
+            },
+            mainHandler
+        )
+        if (!dispatched) {
+            setOverlaysTouchable(true)
+            onFail("手势派发被系统拒绝（dispatchGesture 返回 false）")
+        }
+    }
+
+    private fun tapCoordStep(step: CoordStep, onDone: () -> Unit, onFail: (String) -> Unit) {
+        val (dispW, dispH) = displaySize()
+        tapAtPoint(step.xFrac * dispW, step.yFrac * dispH, onDone, onFail)
+    }
+
+    private fun tapBoundsCenter(bounds: Rect, onDone: () -> Unit, onFail: (String) -> Unit) {
+        tapAtPoint(bounds.exactCenterX(), bounds.exactCenterY(), onDone, onFail)
+    }
+
+    /** 写入文字并回读校验：SET_TEXT 后读输入框，不对则剪贴板粘贴再读；仍不对返回实际内容。 */
+    private fun writeTextVerified(
+        text: String,
+        focusAttempt: Int,
+        onOk: () -> Unit,
+        onFail: (String) -> Unit
+    ) {
+        if (executionCancelled) return
+        val node = findEditableNode()
+        if (node == null) {
+            if (focusAttempt < 8) {
+                mainHandler.postDelayed({ writeTextVerified(text, focusAttempt + 1, onOk, onFail) }, 250L)
+            } else {
+                onFail("当前没有可输入的焦点框")
+            }
+            return
+        }
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        mainHandler.postDelayed({
+            if (executionCancelled) return@postDelayed
+            val actual = currentInputText()
+            if (ContactMatcher.normalize(actual) == ContactMatcher.normalize(text)) {
+                onOk()
+                return@postDelayed
+            }
+            val retryNode = findEditableNode()
+            if (retryNode == null) {
+                onFail(actual.ifBlank { "输入框为空" })
+                return@postDelayed
+            }
+            val clearArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+            }
+            retryNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+            runCatching {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("assistant", text))
+            }
+            retryNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            mainHandler.postDelayed({
+                if (executionCancelled) return@postDelayed
+                val actualAfterPaste = currentInputText()
+                if (ContactMatcher.normalize(actualAfterPaste) == ContactMatcher.normalize(text)) {
+                    onOk()
+                } else {
+                    onFail(actualAfterPaste.ifBlank { "输入框为空" })
+                }
+            }, 350L)
+        }, 350L)
+    }
+
+    private fun assistantMessageStageFail(resultText: String) {
+        executing = false
+        CoordStore.appendLog(this, resultText)
+        AssistantResultStore.setResult(this, resultText)
+        statusLine = resultText.take(60)
+        assistantActive = false
+        assistantKind = ""
+        updatePanelStatus()
+        notifyState()
     }
 
     fun assistantSendMessage(platformLabel: String, recipient: String, message: String) {
@@ -1189,16 +1353,6 @@ class AutomationService : AccessibilityService() {
             assistantFailure("发送人或消息内容为空", "补齐发送人和消息内容后重新确认")
             return
         }
-        val steps = CoordStore.loadSteps(this, CoordCategory.ASSISTANT_MESSAGE, platform)
-        val missing = assistantMessageMissingStep(platform, steps)
-        if (missing != null) {
-            CoordStore.appendLog(this, missing)
-            AssistantResultStore.setResult(this, "$missing（未发送）")
-            statusLine = "助手消息停止：点位缺失"
-            updatePanelStatus()
-            notifyState()
-            return
-        }
         val pkg = executionExpectedPackage
         if (!InstalledApps.isInstalled(this, pkg)) {
             assistantActive = true
@@ -1211,6 +1365,31 @@ class AutomationService : AccessibilityService() {
             assistantFailure("$platform 没有可启动入口（$pkg）", "确认 $platform 能从桌面打开后重试")
             return
         }
+        val steps = CoordStore.loadSteps(this, CoordCategory.ASSISTANT_MESSAGE, platform)
+        val recipientInputIndex = steps.indexOfFirst {
+            it.action == StepAction.INPUT && it.inputTemplate.contains("{{recipient}}")
+        }.let { if (it >= 0) it else steps.indexOfFirst { step -> step.action == StepAction.INPUT } }
+        val messageInputIndex = steps.indexOfFirst {
+            it.action == StepAction.INPUT && it.inputTemplate.contains("{{message}}")
+        }.let { idx ->
+            if (idx >= 0) idx else steps.indices.firstOrNull { i ->
+                i > recipientInputIndex && steps[i].action == StepAction.INPUT
+            } ?: -1
+        }
+        val searchTapStep = if (recipientInputIndex > 0) {
+            steps.take(recipientInputIndex).firstOrNull {
+                it.action == StepAction.TAP || it.action == StepAction.LONG_PRESS
+            }
+        } else {
+            null
+        }
+        val sendTapStep = if (messageInputIndex >= 0) {
+            steps.drop(messageInputIndex + 1).firstOrNull {
+                it.action == StepAction.TAP || it.action == StepAction.LONG_PRESS
+            }
+        } else {
+            null
+        }
         executing = true
         executionCancelled = false
         assistantActive = true
@@ -1218,7 +1397,7 @@ class AutomationService : AccessibilityService() {
         currentCategory = CoordCategory.ASSISTANT_MESSAGE
         currentPlatform = platform
         statusLine = "助手执行中：打开$platform 发送消息"
-        CoordStore.appendLog(this, "助手消息开始：平台=$platform 发送人=$assistantRecipient（已在助手确认），共 ${steps.size} 步")
+        CoordStore.appendLog(this, "助手消息开始：平台=$platform 发送人=$assistantRecipient（已在助手确认），点位辅助 ${steps.size} 步（联系人按文字匹配选择，不盲点）")
         CoordStore.appendLog(this, "QQ/微信执行：只打开平台，跳过链接和附件打开，直接执行配置点位")
         hidePanel()
         updatePanelStatus()
@@ -1232,11 +1411,202 @@ class AutomationService : AccessibilityService() {
             return
         }
         waitForAssistantForeground(pkg, 0, onOk = {
-            runStep(CoordCategory.ASSISTANT_MESSAGE, platform, steps, 0, 1, 1)
+            assistantMessageStageSearchEntry(platform, pkg, searchTapStep, sendTapStep)
         }, onFail = { reason ->
             executing = false
             assistantFailure(reason, "确认 $platform 已打开后重新确认发送")
         })
+    }
+
+    private fun assistantMessageStageSearchEntry(
+        platform: String,
+        pkg: String,
+        searchTapStep: CoordStep?,
+        sendTapStep: CoordStep?
+    ) {
+        if (executionCancelled) return
+        statusLine = "助手执行中：进入$platform 搜索"
+        updatePanelStatus()
+        notifyState()
+        val afterEntry: () -> Unit = {
+            mainHandler.postDelayed({
+                assistantMessageStageRecipientInput(platform, pkg, sendTapStep)
+            }, 600L)
+        }
+        if (searchTapStep != null) {
+            CoordStore.appendLog(this, "助手联系人搜索入口：使用已标点位 ${searchTapStep.name}")
+            tapCoordStep(searchTapStep, onDone = afterEntry, onFail = { reason ->
+                assistantMessageStageFail("助手联系人未找到：搜索入口点位派发失败（期望=$platform 搜索框，实际=$reason；下一步：手动点搜索框后重试，未发送）")
+            })
+            return
+        }
+        val searchNode = collectVisibleNodeTexts().firstOrNull { node ->
+            !node.editable && (ContactMatcher.normalize(node.text) == "搜索" ||
+                ContactMatcher.normalize(node.text) == "search")
+        }
+        if (searchNode != null) {
+            CoordStore.appendLog(this, "助手联系人搜索入口：按可见文字「${searchNode.text}」进入")
+            tapBoundsCenter(searchNode.tapBounds, onDone = afterEntry, onFail = { reason ->
+                assistantMessageStageFail("助手联系人未找到：搜索入口派发失败（期望=$platform 搜索框，实际=$reason；下一步：手动点搜索框后重试，未发送）")
+            })
+            return
+        }
+        if (findEditableNode() != null) {
+            CoordStore.appendLog(this, "助手联系人搜索入口：当前已有输入框，直接输入发送人")
+            afterEntry()
+            return
+        }
+        assistantMessageStageFail(
+            "助手联系人未找到：缺少搜索入口（期望=$platform 搜索框，实际可见=${visibleOutsideSample()}；下一步：在助手消息窗口补标搜索框点击，未发送）"
+        )
+    }
+
+    private fun assistantMessageStageRecipientInput(platform: String, pkg: String, sendTapStep: CoordStep?) {
+        if (executionCancelled) return
+        statusLine = "助手执行中：输入发送人 $assistantRecipient"
+        updatePanelStatus()
+        notifyState()
+        writeTextVerified(assistantRecipient, 0, onOk = {
+            CoordStore.appendLog(this, "助手联系人输入已确认：输入框=${currentInputText()}")
+            assistantMessageStageFindContact(platform, pkg, sendTapStep, 0)
+        }, onFail = { actual ->
+            assistantMessageStageFail(
+                "助手联系人输入未确认（期望=$assistantRecipient，实际输入框=$actual；下一步：手动点搜索框后重试，未发送）"
+            )
+        })
+    }
+
+    private fun assistantMessageStageFindContact(
+        platform: String,
+        pkg: String,
+        sendTapStep: CoordStep?,
+        attempt: Int
+    ) {
+        if (executionCancelled) return
+        val nodes = collectVisibleNodeTexts().filter { !it.editable }
+        val matchedText = ContactMatcher.bestMatch(nodes.map { it.text }, assistantRecipient)
+        if (matchedText != null) {
+            val matchedNode = nodes.first { it.text == matchedText }
+            CoordStore.appendLog(this, "助手联系人已找到：$matchedText")
+            statusLine = "助手执行中：打开联系人 $matchedText"
+            updatePanelStatus()
+            notifyState()
+            tapBoundsCenter(matchedNode.tapBounds, onDone = {
+                assistantMessageStageVerifyChat(platform, pkg, sendTapStep, 0)
+            }, onFail = { reason ->
+                assistantMessageStageFail("助手联系人校验失败（期望聊天=$assistantRecipient，实际=联系人点击派发失败：$reason；下一步：手动打开该联系人聊天后重试，未发送）")
+            })
+            return
+        }
+        if (attempt >= 24) {
+            assistantMessageStageFail(
+                "助手联系人未找到（期望=$assistantRecipient，实际可见=${visibleOutsideSample()}；下一步：核对备注名拼写（含英文大小写/空格）或手动确认该联系人存在，未发送）"
+            )
+            return
+        }
+        mainHandler.postDelayed({
+            assistantMessageStageFindContact(platform, pkg, sendTapStep, attempt + 1)
+        }, 250L)
+    }
+
+    private fun assistantMessageStageVerifyChat(
+        platform: String,
+        pkg: String,
+        sendTapStep: CoordStep?,
+        attempt: Int
+    ) {
+        if (executionCancelled) return
+        val foregroundOk = currentForegroundPackage() == pkg
+        val nodes = collectVisibleNodeTexts()
+        val recipientVisible = nodes.any { !it.editable && ContactMatcher.matches(it.text, assistantRecipient) }
+        val searchBoxStillHoldsRecipient = nodes.any {
+            it.editable && ContactMatcher.normalize(it.text) == ContactMatcher.normalize(assistantRecipient)
+        }
+        if (foregroundOk && recipientVisible && !searchBoxStillHoldsRecipient) {
+            CoordStore.appendLog(this, "助手联系人校验通过：聊天页可见 $assistantRecipient")
+            assistantMessageStageMessageInput(platform, pkg, sendTapStep)
+            return
+        }
+        if (attempt >= 12) {
+            assistantMessageStageFail(
+                "助手联系人校验失败（期望聊天=$assistantRecipient，实际可见=${visibleOutsideSample()}；下一步：手动打开该联系人聊天后重试，未发送）"
+            )
+            return
+        }
+        mainHandler.postDelayed({
+            assistantMessageStageVerifyChat(platform, pkg, sendTapStep, attempt + 1)
+        }, 250L)
+    }
+
+    private fun assistantMessageStageMessageInput(platform: String, pkg: String, sendTapStep: CoordStep?) {
+        if (executionCancelled) return
+        statusLine = "助手执行中：输入消息"
+        updatePanelStatus()
+        notifyState()
+        val editable = findEditableNode()
+        val focusThenWrite: () -> Unit = {
+            writeTextVerified(assistantMessage, 0, onOk = {
+                CoordStore.appendLog(this, "助手消息输入已确认：输入框文字与消息一致")
+                assistantMessageStageSend(platform, pkg, sendTapStep)
+            }, onFail = { actual ->
+                assistantMessageStageFail(
+                    "助手消息输入未确认（期望=$assistantMessage，实际输入框=$actual；下一步：手动点消息输入框后重试，未发送）"
+                )
+            })
+        }
+        if (editable != null) {
+            val bounds = Rect()
+            editable.getBoundsInScreen(bounds)
+            if (!bounds.isEmpty) {
+                tapBoundsCenter(bounds, onDone = {
+                    mainHandler.postDelayed({ focusThenWrite() }, 300L)
+                }, onFail = { focusThenWrite() })
+                return
+            }
+        }
+        focusThenWrite()
+    }
+
+    private fun assistantMessageStageSend(platform: String, pkg: String, sendTapStep: CoordStep?) {
+        if (executionCancelled) return
+        val recipientStillVisible = collectVisibleNodeTexts().any {
+            !it.editable && ContactMatcher.matches(it.text, assistantRecipient)
+        }
+        if (!recipientStillVisible || currentForegroundPackage() != pkg) {
+            assistantMessageStageFail(
+                "助手联系人校验失败（期望聊天=$assistantRecipient，实际可见=${visibleOutsideSample()}；下一步：手动打开该联系人聊天后重试，未发送）"
+            )
+            return
+        }
+        statusLine = "助手执行中：发送消息"
+        updatePanelStatus()
+        notifyState()
+        val afterSend: () -> Unit = {
+            mainHandler.postDelayed({
+                if (!executionCancelled) verifyAssistantMessageAfterSend()
+            }, 1500L)
+        }
+        val sendNode = collectVisibleNodeTexts().firstOrNull { node ->
+            !node.editable && (ContactMatcher.normalize(node.text) == "发送" ||
+                ContactMatcher.normalize(node.text) == "send")
+        }
+        if (sendNode != null) {
+            CoordStore.appendLog(this, "助手发送入口：按可见文字「${sendNode.text}」发送")
+            tapBoundsCenter(sendNode.tapBounds, onDone = afterSend, onFail = { reason ->
+                assistantMessageStageFail("助手消息未验证：发送点击派发失败（实际=$reason；下一步：手动点发送后核对，未按已发送计）")
+            })
+            return
+        }
+        if (sendTapStep != null) {
+            CoordStore.appendLog(this, "助手发送入口：使用已标发送点位 ${sendTapStep.name}")
+            tapCoordStep(sendTapStep, onDone = afterSend, onFail = { reason ->
+                assistantMessageStageFail("助手消息未验证：发送点位派发失败（实际=$reason；下一步：手动点发送后核对，未按已发送计）")
+            })
+            return
+        }
+        assistantMessageStageFail(
+            "助手消息未验证：缺少发送入口（期望=发送按钮，实际可见=${visibleOutsideSample()}；下一步：在助手消息窗口补标发送按钮点击，未发送）"
+        )
     }
 
     private fun verifyAssistantMessageAfterSend() {
