@@ -143,6 +143,17 @@ object PlatformRegistry {
             searchTexts = listOf("搜索", "Search"),
             searchDescriptions = listOf("搜索", "Search"),
             searchViewIdHints = listOf("search")
+        ),
+        PlatformInfo(
+            label = "百度",
+            packageName = "com.baidu.searchbox",
+            searchSupported = true,
+            aliases = listOf("百度搜索", "Baidu", "baidu"),
+            searchTexts = listOf("搜索", "百度一下", "Search"),
+            searchDescriptions = listOf("搜索", "百度一下", "Search"),
+            searchViewIdHints = listOf("search", "search_input", "et_search", "query"),
+            publicWebSupported = true,
+            publicWebReason = "百度网页搜索可公开访问，作为百度App点位缺失时的回退路由"
         )
     )
 

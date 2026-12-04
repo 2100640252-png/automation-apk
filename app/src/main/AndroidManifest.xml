@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- 助手外部指令签名权限：只有同签名软件能给自动化助手发指令。 -->
+    <permission
+        android:name="com.automation.work.permission.ASSISTANT_COMMAND"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.automation.work.permission.ASSISTANT_COMMAND" />
+
     <!-- 链接解析需要联网跟随公开跳转；不登录、不读密码。 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -9,6 +15,10 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 助手识别已安装软件需要；缺失时 Android 11+ 会过滤软件列表。 -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- 助手语音输入需要；系统语音识别可能联网，文字输入为离线本地理解。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <queries>
         <package android:name="com.ss.android.ugc.aweme" />
@@ -23,6 +33,8 @@
         <package android:name="com.tencent.mobileqq" />
         <package android:name="com.whatsapp" />
         <package android:name="org.telegram.messenger" />
+        <package android:name="com.baidu.searchbox" />
+        <package android:name="com.automation.work" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
@@ -39,6 +51,18 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:theme="@style/Theme.AutomationWork">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 第二个桌面图标：自动化助手，与自动化工作同包共用同一无障碍引擎。 -->
+        <activity
+            android:name=".AssistantActivity"
+            android:exported="true"
+            android:label="自动化助手"
             android:theme="@style/Theme.AutomationWork">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -78,6 +102,16 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 助手外部指令入口：签名权限保护，外部软件可连接控制助手。 -->
+        <receiver
+            android:name=".AssistantCommandReceiver"
+            android:exported="true"
+            android:permission="com.automation.work.permission.ASSISTANT_COMMAND">
+            <intent-filter>
+                <action android:name="com.automation.work.ASSISTANT_COMMAND" />
             </intent-filter>
         </receiver>
     </application>

@@ -129,8 +129,9 @@ private fun AppScreen() {
             TabButton("评论", tab == 0) { tab = 0 }
             TabButton("视频发布", tab == 1) { tab = 1 }
             TabButton("搜索", tab == 2) { tab = 2 }
-            TabButton("预定", tab == 3) { tab = 3 }
-            TabButton("日志", tab == 4) { tab = 4 }
+            TabButton("助手消息", tab == 3) { tab = 3 }
+            TabButton("预定", tab == 4) { tab = 4 }
+            TabButton("日志", tab == 5) { tab = 5 }
         }
         Spacer(Modifier.height(10.dp))
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
@@ -138,7 +139,8 @@ private fun AppScreen() {
                 0 -> CategoryPage(context, CoordCategory.COMMENT, refresh) { refresh++ }
                 1 -> CategoryPage(context, CoordCategory.PUBLISH, refresh) { refresh++ }
                 2 -> CategoryPage(context, CoordCategory.SEARCH, refresh) { refresh++ }
-                3 -> SchedulePage(context, refresh) { refresh++ }
+                3 -> CategoryPage(context, CoordCategory.ASSISTANT_MESSAGE, refresh) { refresh++ }
+                4 -> SchedulePage(context, refresh) { refresh++ }
                 else -> LogPage(context, refresh) { refresh++ }
             }
         }
@@ -203,6 +205,9 @@ private fun StatusCard(context: Context, refresh: Int) {
                 SmallAction("开无障碍设置") {
                     context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }
+                SmallAction("打开自动化助手") {
+                    context.startActivity(Intent(context, AssistantActivity::class.java))
+                }
                 val composeView = androidx.compose.ui.platform.LocalView.current
                 var selfTestPassed by remember { mutableStateOf(false) }
                 var expectingTap by remember { mutableStateOf(false) }
@@ -262,6 +267,13 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
     var steps by remember(category, platform, refresh) { mutableStateOf(CoordStore.loadSteps(context, category, platform)) }
 
     Text("${category.label}窗口", color = MainText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+    if (category == CoordCategory.ASSISTANT_MESSAGE) {
+        Text(
+            "助手消息标点：选QQ或微信，依次标 搜索框点击、输入发送人（输入步模板填 {{recipient}}）、点联系人、输入消息（模板填 {{message}}）、点发送。标完回自动化助手确认发送。",
+            color = SubText,
+            fontSize = 12.sp
+        )
+    }
     Spacer(Modifier.height(6.dp))
     Text("平台（内置启动，保留）", color = SubText, fontSize = 13.sp)
     Row(
@@ -292,7 +304,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
         label = { Text(category.textLabel) },
         modifier = Modifier.fillMaxWidth()
     )
-    if (category != CoordCategory.PUBLISH) {
+    if (category != CoordCategory.PUBLISH && category != CoordCategory.ASSISTANT_MESSAGE) {
         Spacer(Modifier.height(8.dp))
         Text("链接（顺着填，下一个空着就结束）", color = SubText, fontSize = 13.sp)
         val fields = links + listOf("")
@@ -316,7 +328,7 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
     Spacer(Modifier.height(8.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         SmallAction("打开平台") { launchPlatform(context, platform) }
-        if (category != CoordCategory.PUBLISH) {
+        if (category != CoordCategory.PUBLISH && category != CoordCategory.ASSISTANT_MESSAGE) {
             SmallAction("打开当前链接") {
                 val link = CoordStore.currentLink(context, category, platform).orEmpty()
                 if (link.isBlank()) {
@@ -489,6 +501,24 @@ private fun CategoryPage(context: Context, category: CoordCategory, refresh: Int
                         bump()
                     }) { Text("保存名", fontSize = 12.sp) }
                 }
+                if (step.action == StepAction.INPUT) {
+                    var templateDraft by remember(step.id) { mutableStateOf(step.inputTemplate) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = templateDraft,
+                            onValueChange = { templateDraft = it },
+                            label = { Text("输入模板：{{recipient}} 或 {{message}}，空则按顺序") },
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = {
+                            val next = steps.toMutableList()
+                            next[index] = step.copy(inputTemplate = templateDraft.trim())
+                            CoordStore.saveSteps(context, category, next, platform)
+                            steps = next
+                            bump()
+                        }) { Text("保存模板", fontSize = 12.sp) }
+                    }
+                }
             }
         }
     }
@@ -645,7 +675,7 @@ private fun SchedulePage(context: Context, refresh: Int, bump: () -> Unit) {
     Spacer(Modifier.height(8.dp))
     Text("窗口", color = SubText, fontSize = 13.sp)
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        CoordCategory.values().forEach { item ->
+        CoordCategory.values().filter { it != CoordCategory.ASSISTANT_MESSAGE }.forEach { item ->
             Button(
                 onClick = { category = item },
                 colors = ButtonDefaults.buttonColors(containerColor = if (category == item) Accent else SurfaceColor, contentColor = Color.White),
@@ -744,7 +774,7 @@ private fun SchedulePage(context: Context, refresh: Int, bump: () -> Unit) {
     Spacer(Modifier.height(10.dp))
     Text("复制脚本夹到预定任务", color = MainText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        CoordCategory.values().forEach { item ->
+        CoordCategory.values().filter { it != CoordCategory.ASSISTANT_MESSAGE }.forEach { item ->
             Button(
                 onClick = { sourceCategory = item },
                 colors = ButtonDefaults.buttonColors(containerColor = if (sourceCategory == item) Accent else SurfaceColor, contentColor = Color.White),

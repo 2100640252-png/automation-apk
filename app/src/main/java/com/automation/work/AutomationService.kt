@@ -117,6 +117,16 @@ class AutomationService : AccessibilityService() {
     private var lastScheduleWarningAt = 0L
     private var scheduleControlMissCount = 0
 
+    // 助手执行链状态（自动化助手页面与外部指令共用同一条链）
+    private var assistantActive = false
+    private var assistantKind = "" // OPEN / SEARCH / MESSAGE
+    private var assistantQuery = ""
+    private var assistantRecipient = ""
+    private var assistantMessage = ""
+    private var assistantPlatformLabel = ""
+    private var assistantInputSeen = 0
+    private var assistantFallbackRoute = false
+
     private fun currentForegroundPackage(): String {
         val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull().orEmpty()
         return if (rootPkg.isNotBlank()) rootPkg else lastForegroundPackage
@@ -338,6 +348,14 @@ class AutomationService : AccessibilityService() {
 
     // ---------------- 手势执行 ----------------
     fun executeCategory(category: CoordCategory, platformLabel: String? = null) {
+        if (category == CoordCategory.ASSISTANT_MESSAGE) {
+            statusLine = "助手消息未执行：必须在自动化助手确认发送"
+            CoordStore.appendLog(this, "助手消息执行被拒绝：助手消息只能在自动化助手确认卡点确认发送后执行，悬浮窗和普通执行不直接发送")
+            Toast.makeText(this, "助手消息请在自动化助手确认发送", Toast.LENGTH_LONG).show()
+            updatePanelStatus()
+            notifyState()
+            return
+        }
         if (executing) {
             CoordStore.appendLog(this, "执行被拒绝：已有执行进行中")
             return
@@ -378,6 +396,12 @@ class AutomationService : AccessibilityService() {
     }
 
     fun executeScheduledTask(task: ScheduledTask) {
+        if (task.category == CoordCategory.ASSISTANT_MESSAGE) {
+            ScheduleStore.updateStatus(this, task.id, "执行失败", "助手消息不走预定任务，请在自动化助手确认发送", enabled = false)
+            ScheduleManager.vibrateWarning(this, "预定任务执行失败：助手消息必须在自动化助手确认发送")
+            CoordStore.appendLog(this, "预定任务被拒绝：助手消息不走预定任务，必须在自动化助手确认发送")
+            return
+        }
         if (executing) {
             ScheduleStore.updateStatus(this, task.id, "等待执行", "已有任务执行中，排队等待", enabled = true)
             CoordStore.appendLog(this, "预定任务排队等待：${task.name}，已有任务执行中")
@@ -419,6 +443,7 @@ class AutomationService : AccessibilityService() {
 
     private fun failStart(category: CoordCategory, platform: String, reason: String, nextStep: String) {
         executing = false
+        if (assistantActive) assistantFailure(reason, nextStep)
         finishScheduledExecution(false, reason)
         statusLine = "执行停止：$reason"
         CoordStore.appendLog(
@@ -579,6 +604,8 @@ class AutomationService : AccessibilityService() {
     fun stopExecution() {
         executionCancelled = true
         executing = false
+        assistantActive = false
+        assistantKind = ""
         finishScheduledExecution(false, "执行被手动停止")
         statusLine = "执行已停止"
         CoordStore.appendLog(this, "执行被手动停止")
@@ -624,6 +651,10 @@ class AutomationService : AccessibilityService() {
                 statusLine = "执行中：第${cycle + 1}/$repeat 轮"
                 updatePanelStatus()
                 mainHandler.postDelayed({ runStep(category, platform, steps, 0, cycle + 1, repeat) }, 600L)
+                return
+            }
+            if (assistantActive) {
+                handleAssistantStepsComplete(category, platform)
                 return
             }
             executing = false
@@ -720,7 +751,11 @@ class AutomationService : AccessibilityService() {
         attempt: Int = 0
     ) {
         if (executionCancelled) return
-        val text = executionTextOverride ?: CoordStore.text(this, category, platform)
+        val text = when {
+            assistantActive && category == CoordCategory.ASSISTANT_MESSAGE -> resolveAssistantMessageInput(step)
+            assistantActive && category == CoordCategory.SEARCH -> assistantQuery
+            else -> executionTextOverride ?: CoordStore.text(this, category, platform)
+        }
         if (text.isBlank()) {
             failExecution(category, platform, index, step, "本分类文字为空，先在软件里填写${category.textLabel}")
             return
@@ -767,6 +802,7 @@ class AutomationService : AccessibilityService() {
         reason: String
     ) {
         executing = false
+        if (assistantActive) assistantFailure("第${index + 1}步失败：$reason", "处理后重新执行")
         finishScheduledExecution(false, "第${index + 1}步失败：$reason")
         val expectedPackage = PlatformRegistry.packageFor(platform)
         statusLine = "执行停止：第${index + 1}步失败"
@@ -813,6 +849,417 @@ class AutomationService : AccessibilityService() {
             CoordStore.appendLog(this, "触碰自测失败：dispatchGesture 返回 false")
             notifyState()
         }
+    }
+
+    // ---------------- 助手执行链 ----------------
+    fun assistantPing(source: String = "助手页面") {
+        statusLine = "助手连接正常：自动化引擎已连接"
+        CoordStore.appendLog(this, "助手连接检查通过：无障碍已连接，来源=$source")
+        AssistantResultStore.setResult(this, "助手连接正常：自动化引擎（无障碍）已连接，来源=$source")
+        updatePanelStatus()
+        notifyState()
+    }
+
+    private fun assistantFailure(reason: String, nextStep: String) {
+        val actual = currentForegroundPackage().ifBlank { "未知" }
+        val text = when (assistantKind) {
+            "SEARCH" -> "助手搜索失败：$reason；期望=百度搜索结果页，实际前台=$actual；下一步：$nextStep"
+            "MESSAGE" -> "助手消息未验证：期望=消息出现在输入框外且输入框清空，实际=$reason（实际前台=$actual）；下一步：$nextStep"
+            else -> "助手打开失败：$reason；期望包名=$executionExpectedPackage，实际前台=$actual；下一步：$nextStep"
+        }
+        CoordStore.appendLog(this, text)
+        AssistantResultStore.setResult(this, text)
+        statusLine = text.take(60)
+        assistantActive = false
+        assistantKind = ""
+        updatePanelStatus()
+        notifyState()
+    }
+
+    private fun waitForAssistantForeground(
+        expectedPackage: String,
+        attempt: Int,
+        onOk: () -> Unit,
+        onFail: (String) -> Unit
+    ) {
+        if (executionCancelled) return
+        val actual = currentForegroundPackage()
+        if (actual == expectedPackage) {
+            CoordStore.appendLog(this, "助手前台已确认：期望=$expectedPackage，实际=$actual")
+            onOk()
+            return
+        }
+        if (attempt >= 40) {
+            onFail("等待目标前台超时：期望=$expectedPackage，实际=${actual.ifBlank { "未知" }}")
+            return
+        }
+        statusLine = "助手执行中：等待目标打开（实际前台=${actual.ifBlank { "未知" }}）"
+        updatePanelStatus()
+        notifyState()
+        mainHandler.postDelayed({ waitForAssistantForeground(expectedPackage, attempt + 1, onOk, onFail) }, 300L)
+    }
+
+    fun assistantOpenPlatform(platformLabel: String, packageName: String?, appName: String) {
+        if (executing) {
+            AssistantResultStore.setResult(this, "助手打开失败：已有执行进行中；下一步：等当前执行结束或停止后重试")
+            CoordStore.appendLog(this, "助手打开被拒绝：已有执行进行中")
+            return
+        }
+        val pkg = packageName?.takeIf { it.isNotBlank() } ?: PlatformRegistry.packageFor(platformLabel)
+        assistantKind = "OPEN"
+        assistantPlatformLabel = platformLabel
+        executionExpectedPackage = pkg
+        if (pkg.isBlank()) {
+            assistantActive = true
+            assistantFailure("平台未内置：$platformLabel", "换一个已内置平台或已安装软件重试")
+            return
+        }
+        if (!InstalledApps.isInstalled(this, pkg)) {
+            assistantActive = true
+            assistantFailure("$appName 未安装（$pkg）", "安装 $appName 后重试")
+            return
+        }
+        val intent = packageManager.getLaunchIntentForPackage(pkg)
+        if (intent == null) {
+            assistantActive = true
+            assistantFailure("$appName 没有可启动入口（$pkg）", "确认该软件能从桌面打开后重试")
+            return
+        }
+        executing = true
+        executionCancelled = false
+        assistantActive = true
+        executionPlatform = platformLabel
+        statusLine = "助手执行中：打开$appName"
+        CoordStore.appendLog(this, "助手开始打开：$appName（$pkg）")
+        hidePanel()
+        updatePanelStatus()
+        notifyState()
+        runCatching {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        }.onFailure {
+            executing = false
+            assistantFailure("打开平台失败：${it.javaClass.simpleName} ${it.message}", "检查软件状态后重试")
+            return
+        }
+        waitForAssistantForeground(pkg, 0, onOk = {
+            executing = false
+            assistantActive = false
+            assistantKind = ""
+            statusLine = "助手已打开：$appName"
+            CoordStore.appendLog(this, "助手打开已确认：$appName 前台=$pkg")
+            AssistantResultStore.setResult(this, "已打开 $appName（前台已确认：$pkg）")
+            updatePanelStatus()
+            notifyState()
+        }, onFail = { reason ->
+            executing = false
+            assistantFailure(reason, "确认 $appName 已打开到目标页面后重新执行")
+        })
+    }
+
+    fun assistantBaiduSearch(query: String) {
+        if (executing) {
+            AssistantResultStore.setResult(this, "助手搜索失败：已有执行进行中；下一步：等当前执行结束或停止后重试")
+            CoordStore.appendLog(this, "助手搜索被拒绝：已有执行进行中")
+            return
+        }
+        val q = query.trim()
+        assistantKind = "SEARCH"
+        assistantQuery = q
+        assistantPlatformLabel = "百度"
+        assistantFallbackRoute = false
+        if (q.isBlank()) {
+            assistantActive = true
+            assistantFailure("搜索内容为空", "输入搜索词后重试，例如 打开百度搜索天气")
+            return
+        }
+        runCatching {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("assistant-search", q))
+        }.onSuccess {
+            CoordStore.appendLog(this, "助手搜索词已复制到剪贴板（打开百度前）")
+        }.onFailure {
+            CoordStore.appendLog(this, "助手搜索词复制到剪贴板失败：${it.javaClass.simpleName} ${it.message}")
+        }
+        val baiduPkg = "com.baidu.searchbox"
+        executionExpectedPackage = baiduPkg
+        val installed = InstalledApps.isInstalled(this, baiduPkg)
+        val steps = CoordStore.loadSteps(this, CoordCategory.SEARCH, "百度")
+        executing = true
+        executionCancelled = false
+        assistantActive = true
+        executionPlatform = "百度"
+        currentCategory = CoordCategory.SEARCH
+        currentPlatform = "百度"
+        hidePanel()
+        updatePanelStatus()
+        notifyState()
+        if (installed && steps.isNotEmpty()) {
+            statusLine = "助手执行中：百度搜索 $q"
+            CoordStore.appendLog(this, "助手百度搜索已打开：百度App路由（$baiduPkg），搜索词=$q，搜索/百度点位 ${steps.size} 步")
+            val intent = packageManager.getLaunchIntentForPackage(baiduPkg)
+            if (intent == null) {
+                executing = false
+                assistantFailure("百度没有可启动入口（$baiduPkg）", "确认百度能从桌面打开，或清空搜索点位走网页回退")
+                return
+            }
+            runCatching {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+            }.onFailure {
+                executing = false
+                assistantFailure("打开百度失败：${it.javaClass.simpleName} ${it.message}", "检查百度状态后重试")
+                return
+            }
+            waitForAssistantForeground(baiduPkg, 0, onOk = {
+                runStep(CoordCategory.SEARCH, "百度", steps, 0, 1, 1)
+            }, onFail = { reason ->
+                executing = false
+                assistantFailure(reason, "确认百度已打开后重新搜索")
+            })
+        } else {
+            assistantFallbackRoute = true
+            val reason = if (!installed) "百度App未安装（$baiduPkg）" else "百度搜索窗口未标点（搜索/百度 点位为空）"
+            val url = "https://www.baidu.com/s?wd=" + Uri.encode(q)
+            statusLine = "助手执行中：网页回退搜索 $q"
+            CoordStore.appendLog(this, "助手百度搜索已打开：网页回退路由，原因=$reason，地址=$url（未按百度App成功计）")
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { startActivity(intent) }.onFailure {
+                executing = false
+                assistantFailure("网页回退打开失败：${it.javaClass.simpleName} ${it.message}", "检查浏览器和网络后重试")
+                return
+            }
+            mainHandler.postDelayed({
+                if (!executionCancelled) extractAssistantSearchResults(q, fallback = true)
+            }, 3500L)
+        }
+    }
+
+    private fun handleAssistantStepsComplete(category: CoordCategory, platform: String) {
+        when (assistantKind) {
+            "SEARCH" -> {
+                statusLine = "助手执行中：读取搜索结果"
+                updatePanelStatus()
+                mainHandler.postDelayed({
+                    if (!executionCancelled) extractAssistantSearchResults(assistantQuery, fallback = false)
+                }, 2500L)
+            }
+            "MESSAGE" -> {
+                statusLine = "助手执行中：验证消息是否发出"
+                updatePanelStatus()
+                mainHandler.postDelayed({
+                    if (!executionCancelled) verifyAssistantMessageAfterSend()
+                }, 1500L)
+            }
+            else -> {
+                executing = false
+                assistantActive = false
+                assistantKind = ""
+                updatePanelStatus()
+                notifyState()
+            }
+        }
+    }
+
+    private fun collectVisibleTexts(): Pair<List<String>, List<String>> {
+        val outside = mutableListOf<String>()
+        val inputTexts = mutableListOf<String>()
+        val root = rootInActiveWindow ?: return outside to inputTexts
+        if ((root.packageName?.toString() ?: "") == packageName) return outside to inputTexts
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(root)
+        var visited = 0
+        while (stack.isNotEmpty() && visited < 600) {
+            val node = stack.removeLast()
+            visited++
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            if (node.isEditable) {
+                if (text.isNotBlank()) inputTexts.add(text)
+            } else {
+                if (text.length >= 2) outside.add(text)
+                if (desc.length >= 2 && desc != text) outside.add(desc)
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { stack.add(it) }
+            }
+        }
+        return outside.distinct() to inputTexts.distinct()
+    }
+
+    private fun extractAssistantSearchResults(query: String, fallback: Boolean) {
+        val (outside, _) = collectVisibleTexts()
+        val snippets = outside
+            .map { it.replace(Regex("\\s+"), " ").take(120) }
+            .filter { it.isNotBlank() }
+            .take(20)
+        executing = false
+        if (snippets.isEmpty()) {
+            assistantFailure(
+                "结果页没有可见文字（期望=搜索结果文字，实际前台=${currentForegroundPackage().ifBlank { "未知" }}）",
+                "确认页面加载完成或登录后重试；百度App路由需先在搜索/百度窗口标点"
+            )
+            return
+        }
+        val route = if (fallback) "网页回退路由" else "百度App路由"
+        val resultText = buildString {
+            appendLine("百度搜索「$query」结果（$route，前台=${currentForegroundPackage().ifBlank { "未知" }}）：")
+            snippets.forEachIndexed { index, snippet -> appendLine("${index + 1}. $snippet") }
+        }.trim().take(2000)
+        CoordStore.appendLog(this, "助手搜索结果已回传：共 ${snippets.size} 条（$route）")
+        AssistantResultStore.setResult(this, resultText)
+        statusLine = "助手搜索完成：结果已回传"
+        assistantActive = false
+        assistantKind = ""
+        updatePanelStatus()
+        notifyState()
+    }
+
+    private fun resolveAssistantMessageInput(step: CoordStep): String {
+        val seenIndex = assistantInputSeen
+        assistantInputSeen++
+        return if (step.inputTemplate.isNotBlank()) {
+            val resolved = step.inputTemplate
+                .replace("{{recipient}}", assistantRecipient)
+                .replace("{{message}}", assistantMessage)
+            CoordStore.appendLog(this, "助手输入已替换：${step.name} 按模板填入")
+            resolved
+        } else if (seenIndex == 0) {
+            CoordStore.appendLog(this, "助手输入已替换：${step.name} 填发送人")
+            assistantRecipient
+        } else {
+            CoordStore.appendLog(this, "助手输入已替换：${step.name} 填消息内容")
+            assistantMessage
+        }
+    }
+
+    private fun assistantMessageMissingStep(platform: String, steps: List<CoordStep>): String? {
+        if (steps.isEmpty()) {
+            return "助手消息点位缺失：$platform 助手消息 窗口未标点；下一步：在自动化工作 助手消息 窗口选$platform 开始标点，依次标搜索框、输入发送人、点联系人、输入消息、点发送"
+        }
+        val inputIndexes = steps.indices.filter { steps[it].action == StepAction.INPUT }
+        var recipientInputIndex = -1
+        var messageInputIndex = -1
+        inputIndexes.forEachIndexed { order, stepIndex ->
+            val template = steps[stepIndex].inputTemplate
+            if (template.contains("{{recipient}}")) recipientInputIndex = stepIndex
+            if (template.contains("{{message}}")) messageInputIndex = stepIndex
+            if (template.isBlank()) {
+                if (order == 0 && recipientInputIndex < 0) recipientInputIndex = stepIndex
+                if (order >= 1 && messageInputIndex < 0) messageInputIndex = stepIndex
+            }
+        }
+        if (recipientInputIndex < 0) {
+            return "助手消息点位缺失：$platform 助手消息 窗口缺少输入发送人步；下一步：在自动化工作 助手消息/$platform 补一个输入步，模板填 {{recipient}}"
+        }
+        if (messageInputIndex < 0) {
+            return "助手消息点位缺失：$platform 助手消息 窗口缺少输入消息步；下一步：在自动化工作 助手消息/$platform 再补一个输入步，模板填 {{message}}"
+        }
+        val hasSendTap = steps.drop(messageInputIndex + 1).any {
+            it.action == StepAction.TAP || it.action == StepAction.LONG_PRESS
+        }
+        if (!hasSendTap) {
+            return "助手消息点位缺失：$platform 助手消息 窗口缺少发送点击步；下一步：在输入消息步后面补标发送按钮的点击"
+        }
+        return null
+    }
+
+    fun assistantSendMessage(platformLabel: String, recipient: String, message: String) {
+        if (executing) {
+            AssistantResultStore.setResult(this, "助手消息未验证：已有执行进行中，未发送；下一步：等当前执行结束或停止后重试")
+            CoordStore.appendLog(this, "助手消息被拒绝：已有执行进行中")
+            return
+        }
+        val platform = CoordStore.canonicalPlatform(platformLabel)
+        assistantKind = "MESSAGE"
+        assistantPlatformLabel = platform
+        assistantRecipient = recipient.trim()
+        assistantMessage = message.trim()
+        assistantInputSeen = 0
+        executionExpectedPackage = PlatformRegistry.packageFor(platform)
+        if (platform != "QQ" && platform != "微信/视频号") {
+            assistantActive = true
+            assistantFailure("助手消息只支持QQ和微信，当前平台=$platform", "在确认卡选择QQ或微信后重试")
+            return
+        }
+        if (assistantRecipient.isBlank() || assistantMessage.isBlank()) {
+            assistantActive = true
+            assistantFailure("发送人或消息内容为空", "补齐发送人和消息内容后重新确认")
+            return
+        }
+        val steps = CoordStore.loadSteps(this, CoordCategory.ASSISTANT_MESSAGE, platform)
+        val missing = assistantMessageMissingStep(platform, steps)
+        if (missing != null) {
+            CoordStore.appendLog(this, missing)
+            AssistantResultStore.setResult(this, "$missing（未发送）")
+            statusLine = "助手消息停止：点位缺失"
+            updatePanelStatus()
+            notifyState()
+            return
+        }
+        val pkg = executionExpectedPackage
+        if (!InstalledApps.isInstalled(this, pkg)) {
+            assistantActive = true
+            assistantFailure("$platform 未安装（期望包名=$pkg）", "安装 $platform 后重试")
+            return
+        }
+        val intent = packageManager.getLaunchIntentForPackage(pkg)
+        if (intent == null) {
+            assistantActive = true
+            assistantFailure("$platform 没有可启动入口（$pkg）", "确认 $platform 能从桌面打开后重试")
+            return
+        }
+        executing = true
+        executionCancelled = false
+        assistantActive = true
+        executionPlatform = platform
+        currentCategory = CoordCategory.ASSISTANT_MESSAGE
+        currentPlatform = platform
+        statusLine = "助手执行中：打开$platform 发送消息"
+        CoordStore.appendLog(this, "助手消息开始：平台=$platform 发送人=$assistantRecipient（已在助手确认），共 ${steps.size} 步")
+        CoordStore.appendLog(this, "QQ/微信执行：只打开平台，跳过链接和附件打开，直接执行配置点位")
+        hidePanel()
+        updatePanelStatus()
+        notifyState()
+        runCatching {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        }.onFailure {
+            executing = false
+            assistantFailure("打开平台失败：${it.javaClass.simpleName} ${it.message}", "检查 $platform 状态后重试")
+            return
+        }
+        waitForAssistantForeground(pkg, 0, onOk = {
+            runStep(CoordCategory.ASSISTANT_MESSAGE, platform, steps, 0, 1, 1)
+        }, onFail = { reason ->
+            executing = false
+            assistantFailure(reason, "确认 $platform 已打开后重新确认发送")
+        })
+    }
+
+    private fun verifyAssistantMessageAfterSend() {
+        val message = assistantMessage
+        val (outside, inputTexts) = collectVisibleTexts()
+        val outsideContains = outside.any {
+            it.contains(message) || (message.length >= 8 && it.contains(message.take(8)))
+        }
+        val inputCleared = inputTexts.none { it.contains(message) }
+        val observed = "输入框外${if (outsideContains) "已出现消息" else "未出现消息"}，输入框${if (inputCleared) "已清空" else "仍有消息文字"}，实际前台=${currentForegroundPackage().ifBlank { "未知" }}"
+        executing = false
+        if (outsideContains && inputCleared) {
+            CoordStore.appendLog(this, "助手消息已验证发出：平台=$assistantPlatformLabel 发送人=$assistantRecipient，消息已在输入框外出现且输入框已清空")
+            AssistantResultStore.setResult(this, "消息已验证发出：$assistantPlatformLabel 给 $assistantRecipient，内容「$message」已在输入框外出现且输入框已清空")
+            statusLine = "助手消息已验证发出"
+            assistantActive = false
+            assistantKind = ""
+        } else {
+            assistantFailure("验证未通过（$observed）", "查看目标App页面，手动确认或补标发送点后重试；未按已发送计")
+            return
+        }
+        updatePanelStatus()
+        notifyState()
     }
 
     // ---------------- 全屏标点监控 ----------------
@@ -1076,7 +1523,8 @@ class AutomationService : AccessibilityService() {
             currentCategory = when (currentCategory) {
                 CoordCategory.COMMENT -> CoordCategory.PUBLISH
                 CoordCategory.PUBLISH -> CoordCategory.SEARCH
-                CoordCategory.SEARCH -> CoordCategory.COMMENT
+                CoordCategory.SEARCH -> CoordCategory.ASSISTANT_MESSAGE
+                CoordCategory.ASSISTANT_MESSAGE -> CoordCategory.COMMENT
             }
             currentPlatform = platformFromForeground() ?: CoordStore.platform(this, currentCategory)
             categoryButton?.text = currentCategory.label

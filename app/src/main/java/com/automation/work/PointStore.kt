@@ -16,7 +16,8 @@ import java.util.Locale
 enum class CoordCategory(val label: String, val textLabel: String) {
     COMMENT("评论", "评论内容"),
     PUBLISH("视频发布", "发布文案"),
-    SEARCH("搜索", "搜索关键词")
+    SEARCH("搜索", "搜索关键词"),
+    ASSISTANT_MESSAGE("助手消息", "助手消息内容")
 }
 
 enum class StepAction(val label: String) {
@@ -37,12 +38,14 @@ data class CoordStep(
     val y2Frac: Float = 0.5f,
     val durationMs: Long = 0L,
     val delayAfterMs: Long = 900L,
-    val path: List<Pair<Float, Float>> = emptyList()
+    val path: List<Pair<Float, Float>> = emptyList(),
+    /** 输入步模板：可填 {{recipient}} / {{message}}，助手消息执行时替换；空则填本分类文字。 */
+    val inputTemplate: String = ""
 ) {
     fun describe(): String {
         val pos = when (action) {
             StepAction.SWIPE -> "(${pct(xFrac)},${pct(yFrac)})→(${pct(x2Frac)},${pct(y2Frac)})"
-            StepAction.INPUT -> "填入本分类文字"
+            StepAction.INPUT -> if (inputTemplate.isBlank()) "填入本分类文字" else "填入模板 $inputTemplate"
             StepAction.WAIT -> "${durationMs}ms"
             else -> "(${pct(xFrac)},${pct(yFrac)})"
         }
@@ -331,7 +334,8 @@ object CoordStore {
                         y2Frac = o.optDouble("y2", 0.5).toFloat(),
                         durationMs = o.optLong("duration", 0L),
                         delayAfterMs = o.optLong("delay", 900L),
-                        path = parsePath(o.optJSONArray("path"))
+                        path = parsePath(o.optJSONArray("path")),
+                        inputTemplate = o.optString("template", "")
                     )
                 )
             }
@@ -363,6 +367,7 @@ object CoordStore {
                     .put("duration", s.durationMs)
                     .put("delay", s.delayAfterMs)
                     .put("path", pathToJson(s.path))
+                    .put("template", s.inputTemplate)
             )
         }
         return arr.toString()
