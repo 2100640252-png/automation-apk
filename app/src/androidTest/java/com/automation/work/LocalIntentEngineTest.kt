@@ -159,6 +159,38 @@ class LocalIntentEngineTest {
     }
 
     @Test
+    fun commentForms_parse() {
+        val send = LocalIntentEngine.parse("打开抖音发送你好")
+        assertEquals(AssistantIntentType.COMMENT, send.type)
+        assertEquals("抖音", send.platformLabel)
+        assertEquals("com.ss.android.ugc.aweme", send.packageName)
+        assertEquals("你好", send.message)
+        assertTrue(send.executable)
+
+        val comment = LocalIntentEngine.parse("打开抖音发评论明天见")
+        assertEquals(AssistantIntentType.COMMENT, comment.type)
+        assertEquals("明天见", comment.message)
+
+        val video = LocalIntentEngine.parse("给抖音视频发评论你好")
+        assertEquals(AssistantIntentType.COMMENT, video.type)
+        assertEquals("抖音", video.platformLabel)
+        assertEquals("你好", video.message)
+
+        val direct = LocalIntentEngine.parse("抖音评论Hello world")
+        assertEquals(AssistantIntentType.COMMENT, direct.type)
+        assertEquals("Hello world", direct.message)
+
+        val kuaishou = LocalIntentEngine.parse("打开快手发评论你好")
+        assertEquals(AssistantIntentType.COMMENT, kuaishou.type)
+        assertEquals("快手", kuaishou.platformLabel)
+
+        val linked = LocalIntentEngine.parse("打开抖音发送你好 https://v.douyin.com/abc/")
+        assertEquals(AssistantIntentType.COMMENT, linked.type)
+        assertEquals("你好", linked.message)
+        assertEquals("https://v.douyin.com/abc/", linked.link)
+    }
+
+    @Test
     fun selfTest_allPass() {
         val lines = LocalIntentEngine.selfTest()
         assertTrue(lines.isNotEmpty())

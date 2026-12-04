@@ -8,15 +8,18 @@ import android.content.Context
 import android.app.KeyguardManager
 import android.content.Intent
 import android.os.PowerManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -126,6 +129,20 @@ class AutomationService : AccessibilityService() {
     private var assistantPlatformLabel = ""
     private var assistantInputSeen = 0
     private var assistantFallbackRoute = false
+
+    // 助手评论链状态（响应器捕捉点位 → 自动化执行并记住）
+    private var commentPlatform = ""
+    private var commentContent = ""
+    private var commentLink = ""
+    private var commentRequestId = ""
+    private var commentPendingStep = ""
+    private var commentForceRecapture = false
+    private var commentRecaptureTried = false
+    private var commentBeforeSnapshot: List<String> = emptyList()
+    private val commentCapturedPoints = mutableMapOf<String, Pair<Float, Float>>()
+    private var commentTimeoutRunnable: Runnable? = null
+
+    fun foregroundPackageForUi(): String = currentForegroundPackage()
 
     private fun currentForegroundPackage(): String {
         val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull().orEmpty()
@@ -606,6 +623,9 @@ class AutomationService : AccessibilityService() {
         executing = false
         assistantActive = false
         assistantKind = ""
+        commentTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        commentTimeoutRunnable = null
+        commentPendingStep = ""
         finishScheduledExecution(false, "执行被手动停止")
         statusLine = "执行已停止"
         CoordStore.appendLog(this, "执行被手动停止")
@@ -1053,6 +1073,13 @@ class AutomationService : AccessibilityService() {
                 updatePanelStatus()
                 mainHandler.postDelayed({
                     if (!executionCancelled) verifyAssistantMessageAfterSend()
+                }, 1500L)
+            }
+            "COMMENT_REPLAY" -> {
+                statusLine = "助手执行中：验证评论是否发出"
+                updatePanelStatus()
+                mainHandler.postDelayed({
+                    if (!executionCancelled) verifyCommentAfterSend(fromReplay = true)
                 }, 1500L)
             }
             else -> {
@@ -1630,6 +1657,285 @@ class AutomationService : AccessibilityService() {
         }
         updatePanelStatus()
         notifyState()
+    }
+
+    // ---------------- 助手评论链（响应器捕捉点位 → 自动化执行并记住） ----------------
+    private fun commentStepLabel(step: String): String = when (step) {
+        ResponderPointReceiver.STEP_COMMENT_ENTRY -> "评论点"
+        ResponderPointReceiver.STEP_INPUT -> "输入点"
+        ResponderPointReceiver.STEP_SEND -> "发送点"
+        else -> step
+    }
+
+    private fun commentFail(resultText: String) {
+        executing = false
+        commentTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        commentTimeoutRunnable = null
+        commentPendingStep = ""
+        CoordStore.appendLog(this, resultText)
+        AssistantResultStore.setResult(this, resultText)
+        statusLine = resultText.take(60)
+        assistantActive = false
+        assistantKind = ""
+        updatePanelStatus()
+        notifyState()
+    }
+
+    private fun responderAccessibilityEnabled(): Boolean {
+        val enabled = runCatching {
+            android.provider.Settings.Secure.getString(
+                contentResolver,
+                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull().orEmpty()
+        return enabled.contains(ResponderPointReceiver.RESPONDER_PACKAGE)
+    }
+
+    private fun rememberedCommentSteps(platform: String): List<CoordStep>? {
+        val steps = CoordStore.loadSteps(this, CoordCategory.COMMENT, platform)
+        val tapIndex = steps.indexOfFirst { it.action == StepAction.TAP || it.action == StepAction.LONG_PRESS }
+        if (tapIndex < 0) return null
+        val inputIndex = steps.indices.firstOrNull { it > tapIndex && steps[it].action == StepAction.INPUT } ?: return null
+        val hasSend = steps.drop(inputIndex + 1).any { it.action == StepAction.TAP || it.action == StepAction.LONG_PRESS }
+        return if (hasSend) steps else null
+    }
+
+    fun assistantSendComment(platformLabel: String, content: String, link: String?, forceRecapture: Boolean) {
+        if (executing) {
+            AssistantResultStore.setResult(this, "助手评论未验证：已有执行进行中，未发送；下一步：等当前执行结束或停止后重试")
+            CoordStore.appendLog(this, "助手评论被拒绝：已有执行进行中")
+            return
+        }
+        val platform = CoordStore.canonicalPlatform(platformLabel)
+        assistantKind = "COMMENT_CAPTURE"
+        assistantPlatformLabel = platform
+        commentPlatform = platform
+        commentContent = content.trim()
+        commentLink = link.orEmpty().trim()
+        commentForceRecapture = forceRecapture
+        commentRecaptureTried = false
+        commentCapturedPoints.clear()
+        executionExpectedPackage = PlatformRegistry.packageFor(platform)
+        if (platform !in listOf("抖音", "快手", "小红书", "B站")) {
+            assistantActive = true
+            commentFail("助手评论未验证：只支持抖音/快手/小红书/B站，当前平台=$platform；下一步：换支持的平台重试")
+            return
+        }
+        if (commentContent.isBlank()) {
+            assistantActive = true
+            commentFail("助手评论未验证：评论内容为空；下一步：补齐评论内容后重新确认")
+            return
+        }
+        val pkg = executionExpectedPackage
+        if (!InstalledApps.isInstalled(this, pkg)) {
+            assistantActive = true
+            commentFail("助手评论未验证：$platform 未安装（期望包名=$pkg）；下一步：安装 $platform 后重试")
+            return
+        }
+        executing = true
+        executionCancelled = false
+        assistantActive = true
+        executionPlatform = platform
+        currentCategory = CoordCategory.COMMENT
+        currentPlatform = platform
+        statusLine = "助手执行中：打开$platform 发送评论"
+        CoordStore.appendLog(this, "助手评论开始：平台=$platform 内容=$commentContent（已在助手确认）")
+        hidePanel()
+        updatePanelStatus()
+        notifyState()
+        val opened = if (commentLink.isNotBlank()) {
+            CoordStore.appendLog(this, "助手评论打开链接：$commentLink")
+            val viewIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(commentLink)).apply {
+                setPackage(pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val ok = runCatching { startActivity(viewIntent); true }.getOrDefault(false)
+            if (!ok) {
+                CoordStore.appendLog(this, "助手评论链接指定包名打开失败，改走系统选择路由")
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(commentLink)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                    true
+                }.getOrDefault(false)
+            } else {
+                true
+            }
+        } else {
+            val launch = packageManager.getLaunchIntentForPackage(pkg)
+            if (launch == null) {
+                false
+            } else {
+                runCatching {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(launch)
+                    true
+                }.getOrDefault(false)
+            }
+        }
+        if (!opened) {
+            commentFail("助手评论未验证：打开 $platform 失败（期望包名=$pkg）；下一步：确认 $platform 能从桌面打开后重试")
+            return
+        }
+        waitForAssistantForeground(pkg, 0, onOk = {
+            val remembered = if (commentForceRecapture) null else rememberedCommentSteps(platform)
+            if (remembered != null) {
+                assistantKind = "COMMENT_REPLAY"
+                executionTextOverride = commentContent
+                CoordStore.appendLog(this, "助手评论回放记住点位：$platform 评论流程共 ${remembered.size} 步")
+                statusLine = "助手执行中：回放记住点位发送评论"
+                updatePanelStatus()
+                mainHandler.postDelayed({
+                    if (!executionCancelled) runStep(CoordCategory.COMMENT, platform, remembered, 0, 1, 1)
+                }, 900L)
+            } else {
+                commentRecaptureTried = true
+                requestResponderStep(ResponderPointReceiver.STEP_COMMENT_ENTRY)
+            }
+        }, onFail = { reason ->
+            commentFail("助手评论未验证：$reason；下一步：确认 $platform 已打开到视频页面后重新确认发送")
+        })
+    }
+
+    private fun requestResponderStep(step: String) {
+        if (executionCancelled) return
+        val label = commentStepLabel(step)
+        if (!InstalledApps.isInstalled(this, ResponderPointReceiver.RESPONDER_PACKAGE)) {
+            commentFail("响应器未安装（期望=${ResponderPointReceiver.RESPONDER_PACKAGE}，实际=未安装）；下一步：安装响应器APK后重试")
+            return
+        }
+        if (!responderAccessibilityEnabled()) {
+            commentFail("响应器未开启（期望=响应器无障碍已开启，实际=未开启）；下一步：在无障碍设置开启响应器后重试")
+            return
+        }
+        commentBeforeSnapshot = collectVisibleTexts().first
+        commentPendingStep = step
+        commentRequestId = "req_${System.currentTimeMillis()}_$step"
+        val intent = Intent(ResponderPointReceiver.ACTION_CAPTURE_STEP).apply {
+            setPackage(ResponderPointReceiver.RESPONDER_PACKAGE)
+            putExtra(ResponderPointReceiver.EXTRA_REQUEST_ID, commentRequestId)
+            putExtra(ResponderPointReceiver.EXTRA_STEP, step)
+            putExtra(ResponderPointReceiver.EXTRA_PLATFORM, commentPlatform)
+            putExtra(ResponderPointReceiver.EXTRA_TARGET_PACKAGE, executionExpectedPackage)
+        }
+        sendBroadcast(intent)
+        CoordStore.appendLog(this, "响应器请求已发送：$label request_id=$commentRequestId")
+        statusLine = "助手执行中：响应器捕捉$label"
+        updatePanelStatus()
+        notifyState()
+        val requestId = commentRequestId
+        val timeout = Runnable {
+            if (!executionCancelled && commentPendingStep == step && commentRequestId == requestId) {
+                commentFail("响应器无响应（期望=request_id=$requestId，实际=10秒超时）；下一步：确认响应器已开启后重试")
+            }
+        }
+        commentTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, 10000L)
+    }
+
+    fun onResponderPoint(
+        requestId: String,
+        step: String,
+        found: Boolean,
+        xFrac: Float,
+        yFrac: Float,
+        evidence: String,
+        visibleSample: String
+    ) {
+        if (assistantKind != "COMMENT_CAPTURE" || requestId != commentRequestId || step != commentPendingStep) {
+            CoordStore.appendLog(this, "响应器点位已忽略：request_id不匹配（期望=$commentRequestId/$commentPendingStep，实际=$requestId/$step）")
+            return
+        }
+        commentTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        commentTimeoutRunnable = null
+        commentPendingStep = ""
+        val label = commentStepLabel(step)
+        if (!found || xFrac < 0f || yFrac < 0f) {
+            commentFail("响应器未捕捉到：$label（期望=${commentPlatform}评论流程，实际可见=$visibleSample）；下一步：确认页面在视频播放页/评论区后重试")
+            return
+        }
+        commentCapturedPoints[step] = xFrac.coerceIn(0f, 1f) to yFrac.coerceIn(0f, 1f)
+        CoordStore.appendLog(this, "响应器已捕捉：$label $evidence")
+        val (dispW, dispH) = displaySize()
+        tapAtPoint(xFrac * dispW, yFrac * dispH, onDone = {
+            when (step) {
+                ResponderPointReceiver.STEP_COMMENT_ENTRY -> {
+                    mainHandler.postDelayed({
+                        if (executionCancelled) return@postDelayed
+                        val (outside, inputTexts) = collectVisibleTexts()
+                        val changed = outside != commentBeforeSnapshot || inputTexts.isNotEmpty() ||
+                            outside.any { it.contains("评论") || it.contains("说点什么") || it.contains("留下") }
+                        if (!changed) {
+                            commentFail("响应器点位无效：评论点点击后页面未变化（期望=评论区打开，实际前台=${currentForegroundPackage().ifBlank { "未知" }}）；下一步：确认视频页面后重新捕捉")
+                        } else {
+                            CoordStore.appendLog(this, "助手评论页面已变化：评论点点击后已打开评论区")
+                            requestResponderStep(ResponderPointReceiver.STEP_INPUT)
+                        }
+                    }, 1400L)
+                }
+                ResponderPointReceiver.STEP_INPUT -> {
+                    writeTextVerified(commentContent, 0, onOk = {
+                        CoordStore.appendLog(this, "助手评论输入已确认：内容已写入输入框")
+                        requestResponderStep(ResponderPointReceiver.STEP_SEND)
+                    }, onFail = { actual ->
+                        commentFail("助手评论输入未确认（期望=$commentContent，实际输入框=$actual）；下一步：手动点评论输入框后重试")
+                    })
+                }
+                ResponderPointReceiver.STEP_SEND -> {
+                    mainHandler.postDelayed({
+                        if (!executionCancelled) verifyCommentAfterSend(fromReplay = false)
+                    }, 1500L)
+                }
+            }
+        }, onFail = { reason ->
+            commentFail("助手评论未验证：$label 点击派发失败（实际=$reason）；下一步：处理后重试")
+        })
+    }
+
+    private fun verifyCommentAfterSend(fromReplay: Boolean) {
+        val content = commentContent
+        val (outside, inputTexts) = collectVisibleTexts()
+        val outsideContains = outside.any {
+            it.contains(content) || (content.length >= 8 && it.contains(content.take(8)))
+        }
+        val inputCleared = inputTexts.none { it.contains(content) }
+        val observed = "输入框外${if (outsideContains) "已出现评论" else "未出现评论"}，输入框${if (inputCleared) "已清空" else "仍有评论文字"}，实际前台=${currentForegroundPackage().ifBlank { "未知" }}"
+        if (outsideContains && inputCleared) {
+            executing = false
+            if (!fromReplay) {
+                val entry = commentCapturedPoints[ResponderPointReceiver.STEP_COMMENT_ENTRY]
+                val input = commentCapturedPoints[ResponderPointReceiver.STEP_INPUT]
+                val send = commentCapturedPoints[ResponderPointReceiver.STEP_SEND]
+                if (entry != null && input != null && send != null) {
+                    val steps = listOf(
+                        CoordStep(id = CoordStore.newId(), name = "评论点", action = StepAction.TAP, xFrac = entry.first, yFrac = entry.second, delayAfterMs = 1400L),
+                        CoordStep(id = CoordStore.newId(), name = "输入点", action = StepAction.INPUT, xFrac = input.first, yFrac = input.second, delayAfterMs = 900L),
+                        CoordStep(id = CoordStore.newId(), name = "发送点", action = StepAction.TAP, xFrac = send.first, yFrac = send.second, delayAfterMs = 1200L)
+                    )
+                    CoordStore.saveSteps(this, CoordCategory.COMMENT, steps, commentPlatform)
+                    CoordStore.setText(this, CoordCategory.COMMENT, content, commentPlatform)
+                    CoordStore.appendLog(this, "响应器点位已记住：$commentPlatform 评论流程共3步")
+                }
+            }
+            CoordStore.appendLog(this, "自动化已验证发送：平台=$commentPlatform，评论已在输入框外出现且输入框已清空")
+            AssistantResultStore.setResult(this, "评论已验证发送：$commentPlatform，内容「$content」已在输入框外出现且输入框已清空")
+            statusLine = "自动化已验证发送"
+            assistantActive = false
+            assistantKind = ""
+            updatePanelStatus()
+            notifyState()
+            return
+        }
+        if (fromReplay && !commentRecaptureTried) {
+            commentRecaptureTried = true
+            assistantKind = "COMMENT_CAPTURE"
+            CoordStore.appendLog(this, "记住点位回放未验证，切换响应器重新捕捉（$observed）")
+            statusLine = "助手执行中：响应器重新捕捉评论点位"
+            updatePanelStatus()
+            requestResponderStep(ResponderPointReceiver.STEP_COMMENT_ENTRY)
+            return
+        }
+        commentFail("自动化发送未验证（$observed）；下一步：查看目标App页面，手动确认或重新捕捉后重试；未按已发送计")
     }
 
     // ---------------- 全屏标点监控 ----------------

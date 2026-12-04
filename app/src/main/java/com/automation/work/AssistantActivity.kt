@@ -99,6 +99,7 @@ private fun AssistantScreen() {
     var voiceStatus by remember { mutableStateOf("语音：未开始。文字输入走离线本地理解引擎；系统语音识别可能联网") }
     var appFilter by remember { mutableStateOf("") }
     var confirmPlatform by remember { mutableStateOf<String?>(null) }
+    var forceRecapture by remember { mutableStateOf(false) }
 
     LaunchedEffect(refresh) {
         val stored = AssistantResultStore.result(context)
@@ -303,7 +304,7 @@ private fun AssistantScreen() {
                 ) == PackageManager.PERMISSION_GRANTED
                 if (granted) startVoice() else audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
-            if (parsed.type != AssistantIntentType.MESSAGE) {
+            if (parsed.type != AssistantIntentType.MESSAGE && parsed.type != AssistantIntentType.COMMENT) {
                 AssistantAction("执行") {
                     when (parsed.type) {
                         AssistantIntentType.LIST_APPS -> {
@@ -352,6 +353,9 @@ private fun AssistantScreen() {
                 if (parsed.type == AssistantIntentType.MESSAGE) {
                     Text("消息不会直接发送：核对下方确认卡后点确认发送。", color = AssistantSubText, fontSize = 12.sp)
                 }
+                if (parsed.type == AssistantIntentType.COMMENT) {
+                    Text("评论不会直接发送：核对下方确认卡后点确认发送，响应器捕捉点位，自动化执行。", color = AssistantSubText, fontSize = 12.sp)
+                }
             }
         }
         Spacer(Modifier.height(10.dp))
@@ -395,6 +399,49 @@ private fun AssistantScreen() {
                             confirmPlatform = null
                             showResult("已取消发送：未执行任何发送")
                             CoordStore.appendLog(context, "助手消息已取消：用户取消，未发送")
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        // ---------- 评论确认卡（助手 → 响应器 → 自动化） ----------
+        if (parsed.type == AssistantIntentType.COMMENT && !parsed.message.isNullOrBlank()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = AssistantSurface),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text("评论发送确认", color = AssistantText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text("平台：${parsed.platformLabel.orEmpty()}", color = AssistantSubText, fontSize = 13.sp)
+                    if (!parsed.link.isNullOrBlank()) {
+                        Text("链接：${parsed.link}", color = AssistantSubText, fontSize = 13.sp)
+                    }
+                    Text("评论内容（按输入原文）：${parsed.message}", color = AssistantSubText, fontSize = 13.sp)
+                    val responderInstalled = InstalledApps.isInstalled(context, "com.response.capture")
+                    Text(
+                        "响应器：${if (responderInstalled) "已安装" else "未安装（下一步：安装响应器APK）"}",
+                        color = AssistantSubText, fontSize = 12.sp
+                    )
+                    Text("一次只发一条评论。点确认发送后，响应器捕捉点位，自动化执行并记住。", color = AssistantSubText, fontSize = 12.sp)
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AssistantAction(if (forceRecapture) "重新捕捉：开" else "重新捕捉：关") {
+                            forceRecapture = !forceRecapture
+                        }
+                        AssistantAction("确认发送") {
+                            requireService("发送评论")?.assistantSendComment(
+                                parsed.platformLabel.orEmpty(),
+                                parsed.message.orEmpty(),
+                                parsed.link,
+                                forceRecapture
+                            )
+                        }
+                        AssistantAction("取消") {
+                            showResult("已取消发送：未执行任何发送")
+                            CoordStore.appendLog(context, "助手评论已取消：用户取消，未发送")
                         }
                     }
                 }

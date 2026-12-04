@@ -35,6 +35,7 @@
         <package android:name="org.telegram.messenger" />
         <package android:name="com.baidu.searchbox" />
         <package android:name="com.automation.work" />
+        <package android:name="com.response.capture" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
@@ -112,6 +113,15 @@
             android:permission="com.automation.work.permission.ASSISTANT_COMMAND">
             <intent-filter>
                 <action android:name="com.automation.work.ASSISTANT_COMMAND" />
+            </intent-filter>
+        </receiver>
+        <!-- 响应器点位回传入口：签名权限保护，只有同签名响应器能回传点位。 -->
+        <receiver
+            android:name=".ResponderPointReceiver"
+            android:exported="true"
+            android:permission="com.automation.work.permission.ASSISTANT_COMMAND">
+            <intent-filter>
+                <action android:name="com.automation.work.RESPONDER_POINT" />
             </intent-filter>
         </receiver>
     </application>

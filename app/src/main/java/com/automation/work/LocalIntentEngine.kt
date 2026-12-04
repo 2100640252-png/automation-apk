@@ -15,6 +15,7 @@ enum class AssistantIntentType(val label: String) {
     OPEN_APP("打开软件"),
     BAIDU_SEARCH("百度搜索"),
     MESSAGE("发送消息"),
+    COMMENT("发送评论"),
     LIST_APPS("查看已安装软件"),
     UNKNOWN("未识别")
 }
@@ -33,6 +34,7 @@ data class ParsedIntent(
     val query: String? = null,
     val recipient: String? = null,
     val message: String? = null,
+    val link: String? = null,
     val confidence: Float = 0f,
     val failureReason: String = ""
 ) {
@@ -46,7 +48,8 @@ data class ParsedIntent(
         packageName?.let { parts.add("包名=$it") }
         query?.let { parts.add("搜索词=$it") }
         recipient?.let { parts.add("发送人=$it") }
-        message?.let { parts.add("消息=$it") }
+        message?.let { parts.add(if (type == AssistantIntentType.COMMENT) "评论内容=$it" else "消息=$it") }
+        link?.let { parts.add("链接=$it") }
         parts.add("置信度=${(confidence * 100).toInt()}%")
         if (failureReason.isNotBlank()) parts.add("失败原因=$failureReason")
         return parts.joinToString("，")
@@ -208,6 +211,86 @@ object LocalIntentEngine {
         return null
     }
 
+    private data class CommentSlots(val platformLabel: String, val content: String, val link: String?)
+
+    private val commentPlatformWords = listOf(
+        "抖音" to "抖音", "快手" to "快手", "小红书" to "小红书",
+        "B站" to "B站", "b站" to "B站", "哔哩哔哩" to "B站", "bilibili" to "B站"
+    )
+
+    private fun platformFromLink(link: String): String? {
+        val lower = link.lowercase()
+        return when {
+            lower.contains("douyin") -> "抖音"
+            lower.contains("kuaishou") || lower.contains("gifshow") -> "快手"
+            lower.contains("xiaohongshu") || lower.contains("xhslink") -> "小红书"
+            lower.contains("bilibili") || lower.contains("b23.tv") -> "B站"
+            else -> null
+        }
+    }
+
+    /** 评论指令：打开抖音发送X / 抖音评论X / 给抖音视频发评论X，可带链接。 */
+    private fun parseComment(s: String): CommentSlots? {
+        val linkMatch = Regex("https?://\\S+").find(s)
+        val link = linkMatch?.value?.trimEnd('。', ',', '，', ')', '）')
+        val withoutLink = if (linkMatch != null) {
+            (s.substring(0, linkMatch.range.first) + " " + s.substring(linkMatch.range.last + 1)).trim()
+        } else {
+            s
+        }
+        var platformLabel: String? = null
+        var platformEnd = -1
+        for ((word, label) in commentPlatformWords) {
+            val idx = withoutLink.indexOf(word, ignoreCase = true)
+            if (idx >= 0 && (platformEnd < 0 || idx + word.length < platformEnd)) {
+                platformLabel = label
+                platformEnd = idx + word.length
+            }
+        }
+        if (platformLabel == null && link != null) {
+            platformLabel = platformFromLink(link)
+            platformEnd = 0
+        }
+        if (platformLabel == null) return null
+        val hasCommentVerb = withoutLink.contains("评论") || withoutLink.contains("发送") ||
+            (link != null && withoutLink.contains("发"))
+        if (!hasCommentVerb && link == null) return null
+        var rest = withoutLink.substring(platformEnd).trim()
+        // 剥掉平台后的连接词
+        var changed = true
+        while (changed) {
+            changed = false
+            val trimmed = rest.trimStart(',', '、', ' ', '里', '中')
+            if (trimmed != rest) {
+                rest = trimmed
+                changed = true
+            }
+            for (lead in listOf("视频", "然后", "再", "里面")) {
+                if (rest.startsWith(lead)) {
+                    rest = rest.removePrefix(lead).trim()
+                    changed = true
+                }
+            }
+        }
+        // 找评论动词：发评论/发送评论/评论/发送/发，取最早出现者
+        val verbs = listOf("发一条评论", "发送评论", "发评论", "评论", "发送", "发")
+        var bestIndex = -1
+        var bestVerb = ""
+        for (verb in verbs) {
+            val idx = rest.indexOf(verb)
+            if (idx < 0) continue
+            if (bestIndex < 0 || idx < bestIndex || (idx == bestIndex && verb.length > bestVerb.length)) {
+                bestIndex = idx
+                bestVerb = verb
+            }
+        }
+        if (bestIndex < 0) return null
+        val content = rest.substring(bestIndex + bestVerb.length)
+            .trim().trimStart(':', ',', ' ').trim()
+        if (content.isBlank()) return CommentSlots(platformLabel, "", link)
+        return CommentSlots(platformLabel, content, link)
+    }
+
     fun parse(rawInput: String, candidates: List<AppCandidate> = emptyList()): ParsedIntent {
         val raw = rawInput.trim()
         if (raw.isBlank()) {
@@ -228,6 +311,32 @@ object LocalIntentEngine {
                 raw = rawInput,
                 confidence = 0.95f
             )
+        }
+
+        // 1.5) 发送评论（先于消息判断，避免「给抖音视频发评论」被误判为消息）
+        val commentSlots = parseComment(s)
+        if (commentSlots != null) {
+            return if (commentSlots.content.isBlank()) {
+                ParsedIntent(
+                    type = AssistantIntentType.COMMENT,
+                    raw = rawInput,
+                    platformLabel = commentSlots.platformLabel,
+                    packageName = PlatformRegistry.packageFor(commentSlots.platformLabel),
+                    link = commentSlots.link,
+                    confidence = 0.4f,
+                    failureReason = "缺少评论内容：请写清要发什么，例如 打开抖音发送你好"
+                )
+            } else {
+                ParsedIntent(
+                    type = AssistantIntentType.COMMENT,
+                    raw = rawInput,
+                    platformLabel = commentSlots.platformLabel,
+                    packageName = PlatformRegistry.packageFor(commentSlots.platformLabel),
+                    message = commentSlots.content,
+                    link = commentSlots.link,
+                    confidence = 0.95f
+                )
+            }
         }
 
         // 2) 发送消息（先于打开/搜索判断，避免「打开微信给…」被误判为只打开）
@@ -401,6 +510,24 @@ object LocalIntentEngine {
             it.platformLabel == "QQ" && it.recipient == "John123" && it.message == "Hi there"
         }
         check("打开百度，然后搜索天气", AssistantIntentType.BAIDU_SEARCH) { it.query == "天气" }
+        check("打开抖音发送你好", AssistantIntentType.COMMENT) {
+            it.platformLabel == "抖音" && it.message == "你好"
+        }
+        check("打开抖音发评论明天见", AssistantIntentType.COMMENT) {
+            it.platformLabel == "抖音" && it.message == "明天见"
+        }
+        check("给抖音视频发评论你好", AssistantIntentType.COMMENT) {
+            it.platformLabel == "抖音" && it.message == "你好"
+        }
+        check("抖音评论Hello world", AssistantIntentType.COMMENT) {
+            it.platformLabel == "抖音" && it.message == "Hello world"
+        }
+        check("打开快手发评论你好", AssistantIntentType.COMMENT) {
+            it.platformLabel == "快手" && it.message == "你好"
+        }
+        check("打开抖音发送你好 https://v.douyin.com/abc/", AssistantIntentType.COMMENT) {
+            it.platformLabel == "抖音" && it.message == "你好" && it.link == "https://v.douyin.com/abc/"
+        }
         return lines
     }
 }
