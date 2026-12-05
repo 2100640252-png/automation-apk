@@ -71,6 +71,18 @@
             </intent-filter>
         </activity>
 
+        <!-- 总控助手：一个聊天面板统一接管、监听、控制自动化与响应器。 -->
+        <activity
+            android:name=".MasterControlActivity"
+            android:exported="true"
+            android:label="总控助手"
+            android:theme="@style/Theme.AutomationWork">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

@@ -1862,9 +1862,10 @@ class AutomationService : AccessibilityService() {
                 ResponderPointReceiver.STEP_COMMENT_ENTRY -> {
                     mainHandler.postDelayed({
                         if (executionCancelled) return@postDelayed
-                        val (outside, inputTexts) = collectVisibleTexts()
-                        val changed = outside != commentBeforeSnapshot || inputTexts.isNotEmpty() ||
-                            outside.any { it.contains("评论") || it.contains("说点什么") || it.contains("留下") }
+                        val (outside, _) = collectVisibleTexts()
+                        val changed = CommentEntryGate.isCommentAreaOpened(
+                            commentBeforeSnapshot, outside, findEditableNode() != null
+                        )
                         if (!changed) {
                             commentFail("响应器点位无效：评论点点击后页面未变化（期望=评论区打开，实际前台=${currentForegroundPackage().ifBlank { "未知" }}）；下一步：确认视频页面后重新捕捉")
                         } else {

@@ -65,6 +65,10 @@ private val AssistantWarn = Color(0xFFF87171)
 class AssistantActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // v5.6.0 起自动化助手入口统一转到总控助手聊天面板。
+        startActivity(Intent(this, MasterControlActivity::class.java))
+        finish()
+        return
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
