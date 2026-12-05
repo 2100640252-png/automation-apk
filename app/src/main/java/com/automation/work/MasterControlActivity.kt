@@ -39,6 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -47,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -153,6 +155,7 @@ private fun MasterChatScreen() {
     var lastCommand by remember { mutableStateOf("") }
     var lastResult by remember { mutableStateOf(AssistantResultStore.result(context)) }
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
 
     fun append(msg: ChatMsg) {
         messages = messages + msg
@@ -279,6 +282,49 @@ private fun MasterChatScreen() {
         }
     }
 
+    fun runModelSelfTest() {
+        scope.launch {
+            reply("正在准备模型…")
+            val result = LlamaEngine.selfTest(context) { percent ->
+                if (percent == 50) scope.launch { reply("正在准备模型…50%") }
+            }
+            if (result.passed) {
+                reply("模型自检通过：${result.output}")
+            } else {
+                reply("模型自检失败：${result.reason}")
+            }
+        }
+    }
+
+    fun explainWithModel(facts: String) {
+        scope.launch {
+            when (val result = LlamaEngine.explainFacts(context, facts)) {
+                is LlamaEngine.GenResult.Ok -> reply("模型说明：${result.text}")
+                is LlamaEngine.GenResult.Failed -> Unit // 失败已由模型层记录 模型运行失败
+            }
+        }
+    }
+
+    fun summarizeWithModel(feedbackPackage: String) {
+        scope.launch {
+            when (val result = LlamaEngine.summarizeFeedback(context, feedbackPackage)) {
+                is LlamaEngine.GenResult.Ok -> reply("模型摘要：${result.text}")
+                is LlamaEngine.GenResult.Failed -> Unit
+            }
+        }
+    }
+
+    fun modelFallback(text: String, failureReason: String) {
+        scope.launch {
+            val parsed = LlamaEngine.parseIntentWithModel(context, text)
+            if (parsed == null) {
+                reply(failureReason)
+            } else {
+                routeMaster(parsed, text)
+            }
+        }
+    }
+
     fun handle(rawText: String) {
         val text = rawText.trim()
         if (text.isBlank()) return
@@ -287,15 +333,36 @@ private fun MasterChatScreen() {
         val candidates = InstalledApps.candidates(context)
         val intent = TotalControlBrain.parse(text, candidates)
         CoordStore.appendLog(context, "总控指令：$text → ${intent.type.label}")
+        if (intent.type == MasterIntentType.UNKNOWN) {
+            modelFallback(
+                text,
+                intent.failureReason.ifBlank { "指令未识别；下一步：说 帮助 看可用指令" }
+            )
+            return
+        }
+        routeMaster(intent, text)
+    }
+
+    fun routeMaster(intent: MasterIntent, text: String) {
         when (intent.type) {
-            MasterIntentType.STATUS ->
-                reply(MasterDiagnostics.renderStatus(MasterDiagnostics.snapshot(context)))
-            MasterIntentType.WHATS_MISSING ->
-                reply(MasterDiagnostics.renderMissing(MasterDiagnostics.snapshot(context)))
-            MasterIntentType.WHY_FAILED ->
-                reply(MasterDiagnostics.renderWhyFailed(MasterDiagnostics.snapshot(context)))
+            MasterIntentType.STATUS -> {
+                val rendered = MasterDiagnostics.renderStatus(MasterDiagnostics.snapshot(context))
+                reply(rendered)
+                explainWithModel(rendered)
+            }
+            MasterIntentType.WHATS_MISSING -> {
+                val rendered = MasterDiagnostics.renderMissing(MasterDiagnostics.snapshot(context))
+                reply(rendered)
+                explainWithModel(rendered)
+            }
+            MasterIntentType.WHY_FAILED -> {
+                val rendered = MasterDiagnostics.renderWhyFailed(MasterDiagnostics.snapshot(context))
+                reply(rendered)
+                explainWithModel(rendered)
+            }
             MasterIntentType.MODEL_STATUS ->
                 reply(LocalModelManager.status(context).describe())
+            MasterIntentType.MODEL_SELF_TEST -> runModelSelfTest()
             MasterIntentType.HELP -> reply(TotalControlBrain.helpText())
             MasterIntentType.STOP -> {
                 val service = AutomationService.instance
@@ -335,6 +402,7 @@ private fun MasterChatScreen() {
                     context, MasterDiagnostics.snapshot(context), lastCommand
                 )
                 append(ChatMsg(fromUser = false, text = pkg, kind = ChatKind.FEEDBACK))
+                summarizeWithModel(pkg)
             }
             MasterIntentType.DELEGATE -> {
                 val parsed = intent.delegate

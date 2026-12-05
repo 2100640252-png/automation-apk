@@ -54,6 +54,25 @@ class TotalControlBrainTest {
         assertEquals(MasterIntentType.UNKNOWN, intent.type)
         assertTrue(intent.failureReason.isNotBlank())
     }
+
+    @Test
+    fun modelSelfTest_parse() {
+        assertEquals(MasterIntentType.MODEL_SELF_TEST, TotalControlBrain.parse("模型自检").type)
+        assertEquals(MasterIntentType.MODEL_SELF_TEST, TotalControlBrain.parse("测试模型").type)
+    }
+
+    @Test
+    fun modelIntentJson_validAccepted() {
+        val parsed = TotalControlBrain.parseModelIntentJson("{\"intent\":\"STATUS\"}", "看看现在咋样")
+        assertEquals(MasterIntentType.STATUS, parsed?.type)
+    }
+
+    @Test
+    fun modelIntentJson_invalidRejected() {
+        assertEquals(null, TotalControlBrain.parseModelIntentJson("不是JSON", "x"))
+        assertEquals(null, TotalControlBrain.parseModelIntentJson("{\"intent\":\"COMMENT\"}", "x"))
+        assertEquals(null, TotalControlBrain.parseModelIntentJson("{\"intent\":\"DELEGATE\"}", "x"))
+    }
 }
 
 @RunWith(AndroidJUnit4::class)
@@ -69,9 +88,11 @@ class MasterDiagnosticsTest {
         kuaishouCommentPoints = 3,
         scheduledTaskCount = 0,
         storageWritable = true,
-        modelInstalled = true,
-        modelName = "qwen.gguf",
-        automationVersion = "5.6.0"
+        modelBuiltIn = true,
+        modelReady = true,
+        modelSelfTestPassed = true,
+        modelName = "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        automationVersion = "5.7.0"
     )
 
     @Test
@@ -104,10 +125,26 @@ class MasterDiagnosticsTest {
     }
 
     @Test
-    fun modelMissing_classifiedNotBlocking() {
-        val s = healthy().copy(modelInstalled = false)
-        assertTrue(MasterDiagnostics.missing(s).any { it.category == "模型包缺失" })
+    fun modelNotReady_classifiedNotBlocking() {
+        val s = healthy().copy(modelReady = false, modelSelfTestPassed = false)
+        assertTrue(MasterDiagnostics.missing(s).any { it.category == "模型未就绪" })
         assertTrue(MasterDiagnostics.commentPrecheckMissing(s).isEmpty())
+    }
+
+    @Test
+    fun modelAssetMissing_classified() {
+        val s = healthy().copy(modelBuiltIn = false, modelReady = false)
+        assertTrue(MasterDiagnostics.missing(s).any { it.category == "模型资产缺失" })
+        assertTrue(MasterDiagnostics.commentPrecheckMissing(s).isEmpty())
+    }
+
+    @Test
+    fun modelFailure_classifiedWithExactCategory() {
+        val s = healthy().copy(
+            modelReady = false,
+            modelFailureReason = "模型校验失败：sha256 不一致"
+        )
+        assertTrue(MasterDiagnostics.missing(s).any { it.category == "模型校验失败" })
     }
 
     @Test

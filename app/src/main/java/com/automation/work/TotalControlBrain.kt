@@ -21,6 +21,7 @@ enum class MasterIntentType(val label: String) {
     REPLAY("回放记住点位"),
     OPEN_SETTINGS("打开无障碍设置"),
     MODEL_STATUS("模型包状态"),
+    MODEL_SELF_TEST("模型自检"),
     HELP("帮助"),
     DELEGATE("执行指令"),
     UNKNOWN("未识别")
@@ -57,6 +58,9 @@ object TotalControlBrain {
     )
     private val modelTriggers = listOf(
         "模型包", "本地模型", "开源模型", "ai模型", "模型状态"
+    )
+    private val modelSelfTestTriggers = listOf(
+        "模型自检", "模型测试", "测试模型", "自检模型"
     )
     private val helpTriggers = listOf(
         "帮助", "你能做什么", "怎么用", "使用说明", "功能"
@@ -112,6 +116,8 @@ object TotalControlBrain {
                 MasterIntent(MasterIntentType.STOP, raw)
             settingsTriggers.any { raw.contains(it) } ->
                 MasterIntent(MasterIntentType.OPEN_SETTINGS, raw)
+            modelSelfTestTriggers.any { raw.contains(it) } ->
+                MasterIntent(MasterIntentType.MODEL_SELF_TEST, raw)
             modelTriggers.any { lower.contains(it.lowercase()) || raw.contains(it) } ->
                 MasterIntent(MasterIntentType.MODEL_STATUS, raw)
             recapture ->
@@ -143,6 +149,35 @@ object TotalControlBrain {
         appendLine("· 打开百度搜索天气、打开微信给张三发消息你好、打开快手")
         appendLine("· 重新捕捉 / 回放记住点位：切换下一次评论的点位方式")
         appendLine("· 停止任务、打开无障碍设置、反馈给Muse（生成反馈包，你复制或分享发给我）")
+        appendLine("· 模型自检：检查内置开源模型是否就绪并知道自己的总控任务")
         append("发送类动作一次只发一条，确认后才执行；没验证成功我不会报成功。")
+    }
+
+    /**
+     * 解析模型输出的受限意图 JSON。只接受总控类意图；
+     * 执行/发送类意图一律拒绝（模型原文不执行动作），非法 JSON 返回 null。
+     */
+    fun parseModelIntentJson(modelOutput: String, raw: String): MasterIntent? {
+        val start = modelOutput.indexOf('{')
+        val end = modelOutput.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        val jsonText = modelOutput.substring(start, end + 1)
+        val intentName = runCatching {
+            org.json.JSONObject(jsonText).optString("intent").trim().uppercase()
+        }.getOrNull() ?: return null
+        val type = when (intentName) {
+            "STATUS" -> MasterIntentType.STATUS
+            "WHATS_MISSING" -> MasterIntentType.WHATS_MISSING
+            "WHY_FAILED" -> MasterIntentType.WHY_FAILED
+            "FEEDBACK" -> MasterIntentType.FEEDBACK
+            "STOP" -> MasterIntentType.STOP
+            "RECAPTURE" -> MasterIntentType.RECAPTURE
+            "REPLAY" -> MasterIntentType.REPLAY
+            "OPEN_SETTINGS" -> MasterIntentType.OPEN_SETTINGS
+            "MODEL_SELF_TEST" -> MasterIntentType.MODEL_SELF_TEST
+            "HELP" -> MasterIntentType.HELP
+            else -> return null
+        }
+        return MasterIntent(type, raw)
     }
 }

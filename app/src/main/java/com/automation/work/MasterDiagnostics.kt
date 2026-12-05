@@ -10,7 +10,7 @@ import android.provider.Settings
  * 逐项检查自动化、响应器、点位、定时任务、日志与模型包，
  * 每项给出 期望 / 实际 / 下一步，失败归因只用确切类别：
  * 未安装、无障碍未开、前台不对、点位缺失、输入未验证、发送未验证、
- * 响应器无响应、版本过旧、模型包缺失。绝不泛泛报失败。
+ * 响应器无响应、版本过旧、模型资产缺失、模型校验失败、模型运行失败、生成超时。绝不泛泛报失败。
  */
 data class DiagSnapshot(
     val automationAccessibilityEnabled: Boolean,
@@ -24,7 +24,10 @@ data class DiagSnapshot(
     val nextScheduledText: String = "",
     val lastFailureLine: String = "",
     val storageWritable: Boolean = true,
-    val modelInstalled: Boolean = false,
+    val modelBuiltIn: Boolean = false,
+    val modelReady: Boolean = false,
+    val modelSelfTestPassed: Boolean = false,
+    val modelFailureReason: String = "",
     val modelName: String = "",
     val automationVersion: String = ""
 )
@@ -97,19 +100,35 @@ object MasterDiagnostics {
             category = "存储不可写"
         )
         checks += DiagCheck(
-            name = "开源模型包",
-            ok = s.modelInstalled,
-            expected = "模型包已安装（${LocalModelManager.EXPECTED_MODEL}）",
-            actual = if (s.modelInstalled) "已安装：${s.modelName}" else "模型包未安装",
-            nextStep = "把模型包放入应用模型目录后重启总控助手；不影响检查与执行",
-            category = "模型包缺失"
+            name = "开源模型",
+            ok = s.modelBuiltIn && s.modelReady,
+            expected = "模型已内置并就绪（${LocalModelManager.EXPECTED_MODEL}）",
+            actual = when {
+                !s.modelBuiltIn -> "模型资产缺失：APK 内没有 ${LocalModelManager.MODEL_ASSET}"
+                s.modelReady && s.modelSelfTestPassed -> "模型已内置/已就绪/自检通过"
+                s.modelReady -> "模型已内置/已就绪，未自检"
+                s.modelFailureReason.isNotBlank() -> "模型已内置，未就绪：${s.modelFailureReason}"
+                else -> "模型已内置，未就绪：待首次准备"
+            },
+            nextStep = if (!s.modelBuiltIn) {
+                "覆盖安装 v5.7.0（模型在包内）"
+            } else {
+                "说 模型自检 准备并自检"
+            },
+            category = when {
+                !s.modelBuiltIn -> "模型资产缺失"
+                s.modelFailureReason.contains("校验失败") -> "模型校验失败"
+                s.modelFailureReason.contains("超时") -> "生成超时"
+                s.modelFailureReason.isNotBlank() -> "模型运行失败"
+                else -> "模型未就绪"
+            }
         )
         checks += DiagCheck(
             name = "自动化版本",
             ok = s.automationVersion.isNotBlank(),
-            expected = "总控助手 v5.6.0",
+            expected = "总控助手 v5.7.0",
             actual = s.automationVersion.ifBlank { "未知" },
-            nextStep = "覆盖安装最新版 automation-v5.6.0.apk",
+            nextStep = "覆盖安装最新版 automation-v5.7.0.apk",
             category = "版本过旧"
         )
         return checks
@@ -243,7 +262,10 @@ object MasterDiagnostics {
             nextScheduledText = nextTask?.let { ScheduleStore.formatTime(it.triggerAtMillis) }.orEmpty(),
             lastFailureLine = lastFailure,
             storageWritable = runCatching { context.filesDir.canWrite() }.getOrDefault(false),
-            modelInstalled = model.installed,
+            modelBuiltIn = model.builtIn,
+            modelReady = model.ready,
+            modelSelfTestPassed = model.selfTestPassed,
+            modelFailureReason = model.failureReason,
             modelName = model.fileName,
             automationVersion = version
         )
