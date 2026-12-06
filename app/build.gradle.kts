@@ -39,7 +39,7 @@ fun downloadFollowingRedirects(url: String, dest: File) {
         conn.instanceFollowRedirects = false
         conn.connectTimeout = 30_000
         conn.readTimeout = 300_000
-        conn.setRequestProperty("User-Agent", "automation-apk-build/5.7.0")
+        conn.setRequestProperty("User-Agent", "automation-apk-build/5.7.1")
         val code = conn.responseCode
         if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
             val location = conn.getHeaderField("Location")
@@ -121,8 +121,8 @@ android {
         applicationId = "com.automation.work"
         minSdk = 26
         targetSdk = 34
-        versionCode = 52
-        versionName = "5.7.0"
+        versionCode = 53
+        versionName = "5.7.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
