@@ -91,7 +91,16 @@ Java_com_automation_work_LlamaEngine_nativeInit(JNIEnv *env, jobject, jstring na
         ggml_backend_load_all();
     }
     llama_backend_init();
-    LOGI("llama backend initialized, nativeLibDir=%s", path.c_str());
+    const size_t reg_count = ggml_backend_reg_count();
+    const size_t dev_count = ggml_backend_dev_count();
+    LOGI("llama backend initialized, nativeLibDir=%s reg=%zu dev=%zu",
+         path.c_str(), reg_count, dev_count);
+    if (reg_count == 0 || dev_count == 0) {
+        set_error("ggml 后端未加载：nativeLibDir 下无后端库（期望 libggml-cpu*.so，实际后端注册数=" +
+                  std::to_string(reg_count) + " 设备数=" + std::to_string(dev_count) +
+                  "，下一步：检查 APK 的 lib/arm64-v8a 后端库是否完整）");
+        return 1;
+    }
     return 0;
 }
 

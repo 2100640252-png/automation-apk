@@ -314,35 +314,6 @@ private fun MasterChatScreen() {
         }
     }
 
-    fun modelFallback(text: String, failureReason: String) {
-        scope.launch {
-            val parsed = LlamaEngine.parseIntentWithModel(context, text)
-            if (parsed == null) {
-                reply(failureReason)
-            } else {
-                routeMaster(parsed, text)
-            }
-        }
-    }
-
-    fun handle(rawText: String) {
-        val text = rawText.trim()
-        if (text.isBlank()) return
-        append(ChatMsg(fromUser = true, text = text))
-        lastCommand = text
-        val candidates = InstalledApps.candidates(context)
-        val intent = TotalControlBrain.parse(text, candidates)
-        CoordStore.appendLog(context, "总控指令：$text → ${intent.type.label}")
-        if (intent.type == MasterIntentType.UNKNOWN) {
-            modelFallback(
-                text,
-                intent.failureReason.ifBlank { "指令未识别；下一步：说 帮助 看可用指令" }
-            )
-            return
-        }
-        routeMaster(intent, text)
-    }
-
     fun routeMaster(intent: MasterIntent, text: String) {
         when (intent.type) {
             MasterIntentType.STATUS -> {
@@ -418,6 +389,35 @@ private fun MasterChatScreen() {
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+    fun modelFallback(text: String, failureReason: String) {
+        scope.launch {
+            val parsed = LlamaEngine.parseIntentWithModel(context, text)
+            if (parsed == null) {
+                reply(failureReason)
+            } else {
+                routeMaster(parsed, text)
+            }
+        }
+    }
+
+    fun handle(rawText: String) {
+        val text = rawText.trim()
+        if (text.isBlank()) return
+        append(ChatMsg(fromUser = true, text = text))
+        lastCommand = text
+        val candidates = InstalledApps.candidates(context)
+        val intent = TotalControlBrain.parse(text, candidates)
+        CoordStore.appendLog(context, "总控指令：$text → ${intent.type.label}")
+        if (intent.type == MasterIntentType.UNKNOWN) {
+            modelFallback(
+                text,
+                intent.failureReason.ifBlank { "指令未识别；下一步：说 帮助 看可用指令" }
+            )
+            return
+        }
+        routeMaster(intent, text)
+    }
+
         Text("总控助手", color = MasterText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Text(
             "统一管自动化和响应器：查状态、问缺什么、下指令、反馈问题",
