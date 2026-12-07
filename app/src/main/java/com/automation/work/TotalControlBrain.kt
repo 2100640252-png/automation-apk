@@ -22,6 +22,8 @@ enum class MasterIntentType(val label: String) {
     OPEN_SETTINGS("打开无障碍设置"),
     MODEL_STATUS("模型包状态"),
     MODEL_SELF_TEST("模型自检"),
+    RESPONDER_START("启动响应器"),
+    GREETING("问候"),
     HELP("帮助"),
     DELEGATE("执行指令"),
     UNKNOWN("未识别")
@@ -38,8 +40,10 @@ data class MasterIntent(
 
 object TotalControlBrain {
 
+    // 注意：这里绝不能放裸“自检”——“模型自检”含“自检”，放这里会在模型自检
+    // 触发词之前命中，导致模型自检永远走到检查状态（v5.7.4 反馈包实测）。
     private val statusTriggers = listOf(
-        "检查状态", "查状态", "当前状态", "状态怎么样", "运行状态", "自检", "检查一下", "体检"
+        "检查状态", "查状态", "当前状态", "状态怎么样", "运行状态", "检查一下", "体检"
     )
     private val missingTriggers = listOf(
         "缺什么", "少了什么", "还缺什么", "运行缺什么", "缺哪些", "需要什么", "要注意什么", "注意什么"
@@ -60,7 +64,13 @@ object TotalControlBrain {
         "模型包", "本地模型", "开源模型", "ai模型", "模型状态"
     )
     private val modelSelfTestTriggers = listOf(
-        "模型自检", "模型测试", "测试模型", "自检模型"
+        "模型自检", "模型测试", "测试模型", "自检模型", "自检"
+    )
+    private val responderTriggers = listOf(
+        "启动响应器", "安装响应器", "响应器启动", "打开响应器", "装响应器"
+    )
+    private val greetingTriggers = listOf(
+        "你好", "您好", "hello", "hi"
     )
     private val helpTriggers = listOf(
         "帮助", "你能做什么", "怎么用", "使用说明", "功能"
@@ -83,6 +93,12 @@ object TotalControlBrain {
         val recapture = raw.contains("重新捕捉") || raw.contains("重新捕获")
         val replay = raw.contains("回放") || raw.contains("用记住的点位") || raw.contains("按记住的点位")
 
+        // 响应器触发词必须在委托意图之前拦下：“启动响应器”会被打开软件正则
+        // （打开|开启|启动）误判成打开软件，直接开响应器应用而不是走启动/检测流程。
+        if (responderTriggers.any { raw.contains(it) }) {
+            return MasterIntent(MasterIntentType.RESPONDER_START, raw)
+        }
+
         // 执行类指令优先委托：含评论/消息/搜索/打开软件槽位时先解析执行意图，
         // 避免「重新捕捉后打开抖音发送X」被误判为纯切换指令。
         val delegate = LocalIntentEngine.parse(raw, candidates)
@@ -103,6 +119,8 @@ object TotalControlBrain {
             )
         }
 
+        // 顺序很关键（v5.7.4 反馈包实测教训）：模型自检触发词必须在状态触发词
+        // 之前检查——“模型自检”含“自检”，若状态先查会把自检误判成检查状态。
         return when {
             feedbackTriggers.any { lower.contains(it.lowercase()) || raw.contains(it) } ->
                 MasterIntent(MasterIntentType.FEEDBACK, raw)
@@ -110,16 +128,20 @@ object TotalControlBrain {
                 MasterIntent(MasterIntentType.WHY_FAILED, raw)
             missingTriggers.any { raw.contains(it) } ->
                 MasterIntent(MasterIntentType.WHATS_MISSING, raw)
-            statusTriggers.any { raw.contains(it) } ->
+            modelSelfTestTriggers.any { raw.contains(it) } ->
+                MasterIntent(MasterIntentType.MODEL_SELF_TEST, raw)
+            responderTriggers.any { raw.contains(it) } ->
+                MasterIntent(MasterIntentType.RESPONDER_START, raw)
+            modelTriggers.any { lower.contains(it.lowercase()) || raw.contains(it) } ->
+                MasterIntent(MasterIntentType.MODEL_STATUS, raw)
+            statusTriggers.any { raw.contains(it) } || raw == "检查" ->
                 MasterIntent(MasterIntentType.STATUS, raw)
+            greetingTriggers.any { raw == it || raw.startsWith(it) } ->
+                MasterIntent(MasterIntentType.GREETING, raw)
             stopTriggers.any { raw == it || raw.startsWith(it) } ->
                 MasterIntent(MasterIntentType.STOP, raw)
             settingsTriggers.any { raw.contains(it) } ->
                 MasterIntent(MasterIntentType.OPEN_SETTINGS, raw)
-            modelSelfTestTriggers.any { raw.contains(it) } ->
-                MasterIntent(MasterIntentType.MODEL_SELF_TEST, raw)
-            modelTriggers.any { lower.contains(it.lowercase()) || raw.contains(it) } ->
-                MasterIntent(MasterIntentType.MODEL_STATUS, raw)
             recapture ->
                 MasterIntent(MasterIntentType.RECAPTURE, raw, platformLabel = platform, forceRecapture = true)
             replay ->
@@ -150,8 +172,17 @@ object TotalControlBrain {
         appendLine("· 重新捕捉 / 回放记住点位：切换下一次评论的点位方式")
         appendLine("· 停止任务、打开无障碍设置、反馈给Muse（生成反馈包，你复制或分享发给我）")
         appendLine("· 模型自检：检查内置开源模型是否就绪并知道自己的总控任务")
+        appendLine("· 启动响应器：响应器已内置，帮你开捕捉服务（内置）、测它有没有回包")
         append("发送类动作一次只发一条，确认后才执行；没验证成功我不会报成功。")
     }
+
+    /**
+     * 聊天门槛：模型原文只有通过这道门才能当聊天回复显示——必须提到总控，
+     * 且提到 检查/诊断/反馈 之一。通不过的一律不进聊天，只记日志备查。
+     */
+    fun passesChatGate(text: String): Boolean =
+        text.contains("总控") &&
+            (text.contains("检查") || text.contains("诊断") || text.contains("反馈"))
 
     /**
      * 解析模型输出的受限意图 JSON。只接受总控类意图；

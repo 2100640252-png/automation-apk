@@ -9,9 +9,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// 内置开源模型：Qwen2.5-0.5B-Instruct Q4_K_M GGUF（官方 Qwen 仓库）。
-// 构建时由 downloadModel 任务下载并校验 sha256 后放入 assets，模型随 APK 一起交付，
-// 用户不需要再单独下载模型包。sha256/size 来自 Hugging Face 文件指针（Xet/LFS oid）。
+// 开源模型包：Qwen2.5-0.5B-Instruct Q4_K_M GGUF（官方 Qwen 仓库）。
+// v5.7.2 起模型不再打进 APK：APK 只保留小体积安装包，GGUF 由手机端
+// 从官方 Hugging Face 地址下载到 filesDir/models 后校验使用。
+// sha256/size 来自 Hugging Face 文件指针（Xet/LFS oid）。
 val modelFileName = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
 val modelSha256 = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
 val modelSizeBytes = 491400032L
@@ -39,7 +40,7 @@ fun downloadFollowingRedirects(url: String, dest: File) {
         conn.instanceFollowRedirects = false
         conn.connectTimeout = 30_000
         conn.readTimeout = 300_000
-        conn.setRequestProperty("User-Agent", "automation-apk-build/5.7.1")
+        conn.setRequestProperty("User-Agent", "automation-apk-build/5.7.2")
         val code = conn.responseCode
         if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
             val location = conn.getHeaderField("Location")
@@ -60,14 +61,14 @@ fun downloadFollowingRedirects(url: String, dest: File) {
 }
 
 val downloadModel by tasks.registering {
-    description = "Download and verify the built-in Qwen GGUF model into generated assets"
+    description = "Download and verify the Qwen GGUF model pack for release publishing"
     val outFile = modelAssetsDir.map { it.file("models/$modelFileName") }
     outputs.file(outFile)
     doLast {
         val target = outFile.get().asFile
         target.parentFile.mkdirs()
         if (target.exists() && target.length() == modelSizeBytes && sha256Of(target) == modelSha256) {
-            logger.lifecycle("内置模型已存在且校验通过：${target.absolutePath}")
+            logger.lifecycle("模型包已存在且校验通过：${target.absolutePath}")
             return@doLast
         }
         // 本地构建可通过 MODEL_LOCAL_FILE 指向已下载并校验过的模型缓存，避免重复下载；
@@ -78,13 +79,13 @@ val downloadModel by tasks.registering {
         ) {
             localModel.copyTo(target, overwrite = true)
             logger.lifecycle(
-                "内置模型下载并校验通过（本地缓存复制）：size=$modelSizeBytes sha256=$modelSha256 ${localModel.absolutePath}"
+                "模型包下载并校验通过（本地缓存复制）：size=$modelSizeBytes sha256=$modelSha256 ${localModel.absolutePath}"
             )
             return@doLast
         }
         val tmp = File(target.parentFile, "$modelFileName.tmp")
         if (tmp.exists()) tmp.delete()
-        logger.lifecycle("正在下载内置模型：$modelUrl")
+        logger.lifecycle("正在下载模型包：$modelUrl")
         downloadFollowingRedirects(modelUrl, tmp)
         val actualSize = tmp.length()
         val actualSha = sha256Of(tmp)
@@ -99,13 +100,14 @@ val downloadModel by tasks.registering {
             tmp.copyTo(target, overwrite = true)
             tmp.delete()
         }
-        logger.lifecycle("内置模型下载并校验通过：size=$actualSize sha256=$actualSha")
+        logger.lifecycle("模型包下载并校验通过：size=$actualSize sha256=$actualSha")
     }
 }
 
-// Test-only emulator variant: -PexcludeModelAsset=true builds without the model asset
-// (release builds never set this property and are unchanged).
-val excludeModelAsset = providers.gradleProperty("excludeModelAsset").orNull == "true"
+// v5.7.2 默认把 GGUF 排除在 APK 外，避免 510MB 单包在手机安装路径失败。
+// 只有显式 -PexcludeModelAsset=false 的本地实验构建才把模型放回 assets；
+// 发布构建使用默认排除；模型包由手机端从官方源下载并校验。
+val excludeModelAsset = providers.gradleProperty("excludeModelAsset").orNull != "false"
 if (!excludeModelAsset) {
     tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }
         .configureEach { dependsOn(downloadModel) }
@@ -121,12 +123,13 @@ android {
         applicationId = "com.automation.work"
         minSdk = 26
         targetSdk = 34
-        versionCode = 53
-        versionName = "5.7.1"
+        versionCode = 58
+        versionName = "5.7.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // 发布包只带真机 arm64；debug/模拟器测试在 buildTypes.debug 追加 x86_64。
+            abiFilters += listOf("arm64-v8a")
         }
 
         externalNativeBuild {
@@ -148,6 +151,7 @@ android {
         }
 
         buildConfigField("String", "MODEL_FILE_NAME", "\"$modelFileName\"")
+        buildConfigField("String", "MODEL_RELEASE_ASSET", "\"$modelFileName\"")
         buildConfigField("String", "MODEL_SHA256", "\"$modelSha256\"")
         buildConfigField("long", "MODEL_SIZE_BYTES", "${modelSizeBytes}L")
     }
@@ -183,6 +187,10 @@ android {
     // 本地没有这些环境变量时，release 构建不设签名（不影响 debug 开发）。
     signingConfigs {
         create("release") {
+            // 同一把固定证书，同时启用 v1+v2+v3，提高旧系统/厂商安装器兼容性。
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
             val keystoreFile = System.getenv("KEYSTORE_FILE")
             if (!keystoreFile.isNullOrBlank()) {
                 storeFile = file(keystoreFile)
@@ -195,6 +203,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            ndk {
+                // CI 模拟器是 x86_64；只给 debug/测试包追加，release 仍只有 arm64-v8a。
+                abiFilters += "x86_64"
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

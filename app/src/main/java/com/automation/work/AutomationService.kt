@@ -1681,16 +1681,6 @@ class AutomationService : AccessibilityService() {
         notifyState()
     }
 
-    private fun responderAccessibilityEnabled(): Boolean {
-        val enabled = runCatching {
-            android.provider.Settings.Secure.getString(
-                contentResolver,
-                android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-            )
-        }.getOrNull().orEmpty()
-        return enabled.contains(ResponderPointReceiver.RESPONDER_PACKAGE)
-    }
-
     private fun rememberedCommentSteps(platform: String): List<CoordStep>? {
         val steps = CoordStore.loadSteps(this, CoordCategory.COMMENT, platform)
         val tapIndex = steps.indexOfFirst { it.action == StepAction.TAP || it.action == StepAction.LONG_PRESS }
@@ -1800,26 +1790,19 @@ class AutomationService : AccessibilityService() {
     private fun requestResponderStep(step: String) {
         if (executionCancelled) return
         val label = commentStepLabel(step)
-        if (!InstalledApps.isInstalled(this, ResponderPointReceiver.RESPONDER_PACKAGE)) {
-            commentFail("响应器未安装（期望=${ResponderPointReceiver.RESPONDER_PACKAGE}，实际=未安装）；下一步：安装响应器APK后重试")
-            return
-        }
-        if (!responderAccessibilityEnabled()) {
-            commentFail("响应器未开启（期望=响应器无障碍已开启，实际=未开启）；下一步：在无障碍设置开启响应器后重试")
-            return
-        }
         commentBeforeSnapshot = collectVisibleTexts().first
         commentPendingStep = step
         commentRequestId = "req_${System.currentTimeMillis()}_$step"
-        val intent = Intent(ResponderPointReceiver.ACTION_CAPTURE_STEP).apply {
-            setPackage(ResponderPointReceiver.RESPONDER_PACKAGE)
-            putExtra(ResponderPointReceiver.EXTRA_REQUEST_ID, commentRequestId)
-            putExtra(ResponderPointReceiver.EXTRA_STEP, step)
-            putExtra(ResponderPointReceiver.EXTRA_PLATFORM, commentPlatform)
-            putExtra(ResponderPointReceiver.EXTRA_TARGET_PACKAGE, executionExpectedPackage)
+        // 内置响应器优先（进程内直接调用），独立响应器兜底（广播）。
+        val route = CaptureRouter.requestStep(
+            this, commentRequestId, step, commentPlatform, executionExpectedPackage
+        )
+        if (route is CaptureRouter.Route.Unavailable) {
+            commentFail(route.reason)
+            return
         }
-        sendBroadcast(intent)
-        CoordStore.appendLog(this, "响应器请求已发送：$label request_id=$commentRequestId")
+        val via = if (route is CaptureRouter.Route.Embedded) "内置响应器" else "独立响应器"
+        CoordStore.appendLog(this, "响应器请求已发送（$via）：$label request_id=$commentRequestId")
         statusLine = "助手执行中：响应器捕捉$label"
         updatePanelStatus()
         notifyState()

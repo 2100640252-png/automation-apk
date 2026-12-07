@@ -424,9 +424,8 @@ private fun AssistantScreen() {
                         Text("链接：${parsed.link}", color = AssistantSubText, fontSize = 13.sp)
                     }
                     Text("评论内容（按输入原文）：${parsed.message}", color = AssistantSubText, fontSize = 13.sp)
-                    val responderInstalled = InstalledApps.isInstalled(context, "com.response.capture")
                     Text(
-                        "响应器：${if (responderInstalled) "已安装" else "未安装（下一步：安装响应器APK）"}",
+                        "响应器：已内置（随软件一起安装；下一步：到无障碍设置开启 响应器捕捉服务（内置））",
                         color = AssistantSubText, fontSize = 12.sp
                     )
                     Text("一次只发一条评论。点确认发送后，响应器捕捉点位，自动化执行并记住。", color = AssistantSubText, fontSize = 12.sp)

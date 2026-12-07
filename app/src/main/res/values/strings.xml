@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">坐标自动化</string>
     <string name="accessibility_description">用于在你开始标记后记录你点击的位置，并在你点执行时按坐标发送模拟触摸、滑动、长按和输入文字事件。只在你主动操作时工作，可随时在设置里关闭。</string>
+    <string name="capture_accessibility_description">内置响应器：只扫描当前页面找评论点、输入点、发送点并回传给自动化，不点击、不输入、不发送。只在自动化发出捕捉请求时工作，可随时在设置里关闭。</string>
 </resources>

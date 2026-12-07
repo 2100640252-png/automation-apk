@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.RecognizerIntent
@@ -113,6 +114,11 @@ private object MasterChatStore {
     }
 }
 
+/** 进程内只自动检测/安装一次模型：总控每次打开都检测状态，但下载+安装只自动触发一次，避免旋转/重进重复跑。 */
+private object ModelAutoInstall {
+    @Volatile var launched: Boolean = false
+}
+
 class MasterControlActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -175,6 +181,8 @@ private fun MasterChatScreen() {
             }
         }
     }
+    // 打开总控自动检测模型在 runModelSelfTest 定义之后触发（见下方 LaunchedEffect），
+    // 避免在声明前引用本地函数。
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
     }
@@ -282,34 +290,185 @@ private fun MasterChatScreen() {
         }
     }
 
-    fun runModelSelfTest() {
+    /**
+     * 模型自检 / 自动安装：下载（缺失或部分下载时）-> 校验 -> 加载 -> 生成检查。
+     * autoInstall=true 是打开总控时的自动流程：先报“正在检测模型…”；
+     * 已就绪且已自检通过时只报“模型已就绪”；通过后报“模型安装成功”
+     * （聊天面板 + 模型通知）并记日志“模型已就绪”，失败报确切类别与下一步，
+     * 绝不假装成功。autoInstall=false 是手动说“模型自检”的原流程。
+     */
+    fun runModelSelfTest(autoInstall: Boolean = false) {
         scope.launch {
-            reply("正在准备模型…")
-            val result = LlamaEngine.selfTest(context) { percent ->
-                if (percent == 50) scope.launch { reply("正在准备模型…50%") }
+            val status = LocalModelManager.status(context)
+            if (autoInstall) {
+                reply("正在检测模型…")
+                if (status.ready && status.selfTestPassed) {
+                    reply("模型已就绪")
+                    return@launch
+                }
             }
-            if (result.passed) {
-                reply("模型自检通过：${result.output}")
+            if (status.ready) {
+                reply("模型包已就绪，正在自检…")
             } else {
-                reply("模型自检失败：${result.reason}")
+                reply(status.describe())
+                reply("正在下载模型包，下载完成并校验通过后自动自检…")
+            }
+            var lastPercent = -1
+            val result = LlamaEngine.selfTest(
+                context,
+                onProgress = { percent ->
+                    if (percent in listOf(0, 25, 50, 75, 100) && percent != lastPercent) {
+                        lastPercent = percent
+                        scope.launch { reply("模型包下载中…$percent%") }
+                    }
+                },
+                onStatus = { text ->
+                    if (text.contains("中断") || text.contains("失败") ||
+                        text.contains("校验通过") || text.contains("校验中")
+                    ) {
+                        scope.launch { reply(text) }
+                    }
+                }
+            )
+            if (result.passed) {
+                if (autoInstall) {
+                    reply(LocalModelManager.INSTALL_SUCCESS_TEXT)
+                    CoordStore.appendLog(
+                        context,
+                        "模型已就绪：${LocalModelManager.EXPECTED_MODEL}，自检通过"
+                    )
+                    ModelDownloadService.notifyInstalled(context)
+                } else {
+                    reply("模型自检通过：${result.output}")
+                }
+            } else {
+                if (autoInstall) {
+                    reply("模型安装失败：${result.reason}")
+                } else {
+                    reply("模型自检失败：${result.reason}")
+                }
             }
         }
     }
 
+    // 打开总控自动检测模型：缺失/部分下载/未校验时自动开始前台下载并安装，
+    // 不用等用户说 模型自检；手动说 模型自检 仍可重新检查/重试。
+    // 进程内只自动触发一次，避免旋转/重进重复跑。
+    LaunchedEffect("modelAutoInstall") {
+        if (ModelAutoInstall.launched) return@LaunchedEffect
+        ModelAutoInstall.launched = true
+        runModelSelfTest(autoInstall = true)
+    }
+
+    /**
+     * 模型原文门槛：只有通过 TotalControlBrain.passesChatGate 的模型输出才能
+     * 当聊天回复显示；通不过就用更严格的提示重试一次，还通不过就丢弃原文
+     * （只记日志备查，截断 200 字），改回确定性文案，绝不把莫名其妙的话贴进聊天。
+     */
     fun explainWithModel(facts: String) {
         scope.launch {
-            when (val result = LlamaEngine.explainFacts(context, facts)) {
-                is LlamaEngine.GenResult.Ok -> reply("模型说明：${result.text}")
-                is LlamaEngine.GenResult.Failed -> Unit // 失败已由模型层记录 模型运行失败
+            val first = LlamaEngine.explainFacts(context, facts)
+            val text = (first as? LlamaEngine.GenResult.Ok)?.text
+            if (text != null && TotalControlBrain.passesChatGate(text)) {
+                reply("模型说明：$text")
+                return@launch
             }
+            if (text != null) {
+                CoordStore.appendLog(context, "模型说明未过门槛，已丢弃原文（截断200字）：${text.take(200)}")
+            }
+            val retry = LlamaEngine.explainFacts(context, facts, strict = true)
+            val retryText = (retry as? LlamaEngine.GenResult.Ok)?.text
+            if (retryText != null && TotalControlBrain.passesChatGate(retryText)) {
+                reply("模型说明：$retryText")
+                return@launch
+            }
+            if (retryText != null) {
+                CoordStore.appendLog(context, "模型说明重试仍未过门槛，已丢弃原文（截断200字）：${retryText.take(200)}")
+                reply("模型说明未通过检查，已按上面的检查结果为准（确定性检查结果不变）。")
+            }
+            // 模型不可用（GenResult.Failed）时保持沉默：失败已由模型层记录，不贴乱码。
         }
     }
 
     fun summarizeWithModel(feedbackPackage: String) {
         scope.launch {
-            when (val result = LlamaEngine.summarizeFeedback(context, feedbackPackage)) {
-                is LlamaEngine.GenResult.Ok -> reply("模型摘要：${result.text}")
-                is LlamaEngine.GenResult.Failed -> Unit
+            val first = LlamaEngine.summarizeFeedback(context, feedbackPackage)
+            val text = (first as? LlamaEngine.GenResult.Ok)?.text
+            if (text != null && TotalControlBrain.passesChatGate(text)) {
+                reply("模型摘要：$text")
+                return@launch
+            }
+            if (text != null) {
+                CoordStore.appendLog(context, "模型摘要未过门槛，已丢弃原文（截断200字）：${text.take(200)}")
+            }
+            val retry = LlamaEngine.summarizeFeedback(context, feedbackPackage, strict = true)
+            val retryText = (retry as? LlamaEngine.GenResult.Ok)?.text
+            if (retryText != null && TotalControlBrain.passesChatGate(retryText)) {
+                reply("模型摘要：$retryText")
+                return@launch
+            }
+            if (retryText != null) {
+                CoordStore.appendLog(context, "模型摘要重试仍未过门槛，已丢弃原文（截断200字）：${retryText.take(200)}")
+                reply("模型摘要未通过检查，反馈包原文见上方。")
+            }
+        }
+    }
+
+    /**
+     * 一键启动响应器（v5.7.6 起响应器已内置，随软件一起安装，不再需要单独装 APK）：
+     * 内置捕捉服务未开 -> 直达无障碍设置，点名“响应器捕捉服务（内置）”；
+     * 已开 -> 发 ping（内置优先，独立响应器兜底），10 秒内有回包才算启动成功，
+     * 否则报“响应器无响应”并写明哪一步失败（请求发不出 / 超时无回包）。
+     */
+    fun startResponder() {
+        scope.launch {
+            val snap = MasterDiagnostics.snapshot(context)
+            if (!snap.responderAccessibilityEnabled) {
+                reply(
+                    "内置响应器捕捉服务未开启；" +
+                        "下一步：正在打开无障碍设置，找到“响应器捕捉服务（内置）”并开启，回来再说 启动响应器。"
+                )
+                CoordStore.appendLog(context, "响应器启动：内置捕捉服务未开启，打开无障碍设置")
+                runCatching {
+                    context.startActivity(
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }.onFailure {
+                    reply("打开无障碍设置失败：${it.message}；下一步：手动到系统设置→无障碍，开启 响应器捕捉服务（内置）")
+                }
+                return@launch
+            }
+            val requestId = "${ResponderPointReceiver.PING_PREFIX}${System.currentTimeMillis()}"
+            ResponderPing.reset(requestId)
+            reply("内置响应器捕捉服务已开启，正在 ping 测试它有没有回包…")
+            val route = CaptureRouter.requestStep(
+                context, requestId, ResponderPointReceiver.STEP_PING, "", ""
+            )
+            if (route is CaptureRouter.Route.Unavailable) {
+                reply("响应器无响应（${route.reason}）")
+                CoordStore.appendLog(context, "响应器启动失败：${route.reason} request_id=$requestId")
+                return@launch
+            }
+            val via = if (route is CaptureRouter.Route.Embedded) "内置响应器" else "独立响应器"
+            val deadline = System.currentTimeMillis() + 10_000L
+            var replied = false
+            while (System.currentTimeMillis() < deadline) {
+                if (ResponderPing.replied(requestId)) {
+                    replied = true
+                    break
+                }
+                delay(250L)
+            }
+            if (replied) {
+                reply("响应器已启动（$via）：捕捉服务已开启，ping 有回包（${ResponderPing.lastSample.ifBlank { "无可见文字" }}）。可以发评论指令了。")
+                CoordStore.appendLog(context, "响应器已启动（$via）：ping 有回包 request_id=$requestId")
+            } else {
+                reply(
+                    "响应器无响应（期望=10秒内回包 request_id=$requestId，实际=超时）；" +
+                        "下一步：到系统设置→无障碍，关掉再重开 响应器捕捉服务（内置），或重启手机后重试"
+                )
+                CoordStore.appendLog(context, "响应器启动失败：ping 超时 request_id=$requestId")
             }
         }
     }
@@ -334,6 +493,9 @@ private fun MasterChatScreen() {
             MasterIntentType.MODEL_STATUS ->
                 reply(LocalModelManager.status(context).describe())
             MasterIntentType.MODEL_SELF_TEST -> runModelSelfTest()
+            MasterIntentType.RESPONDER_START -> startResponder()
+            MasterIntentType.GREETING ->
+                reply("你好，我是总控助手，统一管自动化和响应器。你可以直接说 检查状态、启动响应器、模型自检，或 打开抖音发送测试内容。")
             MasterIntentType.HELP -> reply(TotalControlBrain.helpText())
             MasterIntentType.STOP -> {
                 val service = AutomationService.instance
@@ -425,7 +587,7 @@ private fun MasterChatScreen() {
         )
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("检查状态", "为什么失败", "缺什么", "反馈给Muse", "停止任务").forEach { chip ->
+            listOf("检查状态", "为什么失败", "缺什么", "启动响应器", "反馈给Muse", "停止任务").forEach { chip ->
                 Button(
                     onClick = { handle(chip) },
                     colors = ButtonDefaults.buttonColors(containerColor = MasterSurface),

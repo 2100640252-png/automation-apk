@@ -10,7 +10,7 @@ import android.provider.Settings
  * 逐项检查自动化、响应器、点位、定时任务、日志与模型包，
  * 每项给出 期望 / 实际 / 下一步，失败归因只用确切类别：
  * 未安装、无障碍未开、前台不对、点位缺失、输入未验证、发送未验证、
- * 响应器无响应、版本过旧、模型资产缺失、模型校验失败、模型运行失败、生成超时。绝不泛泛报失败。
+ * 响应器无响应、版本过旧、模型包未下载、模型校验失败、模型运行失败、生成超时。绝不泛泛报失败。
  */
 data class DiagSnapshot(
     val automationAccessibilityEnabled: Boolean,
@@ -24,8 +24,9 @@ data class DiagSnapshot(
     val nextScheduledText: String = "",
     val lastFailureLine: String = "",
     val storageWritable: Boolean = true,
-    val modelBuiltIn: Boolean = false,
+    val modelDownloaded: Boolean = false,
     val modelReady: Boolean = false,
+    val modelPartialBytes: Long = 0L,
     val modelSelfTestPassed: Boolean = false,
     val modelFailureReason: String = "",
     val modelName: String = "",
@@ -43,7 +44,10 @@ data class DiagCheck(
 
 object MasterDiagnostics {
 
+    /** 独立响应器包名（仅作兜底兼容；v5.7.6 起响应器已内置，不再需要单独安装）。 */
     const val RESPONDER_PACKAGE = "com.response.capture"
+    /** 内置捕捉服务类名片段：无障碍已开启列表里形如 com.automation.work/.EmbeddedCaptureService。 */
+    const val EMBEDDED_CAPTURE_SERVICE = "EmbeddedCaptureService"
 
     /** 纯分类：把快照变成逐项检查结果（可单测）。 */
     fun classify(s: DiagSnapshot): List<DiagCheck> {
@@ -62,22 +66,18 @@ object MasterDiagnostics {
         )
         checks += DiagCheck(
             name = "响应器安装",
-            ok = s.responderInstalled,
-            expected = "响应器已安装",
-            actual = if (s.responderInstalled) "已安装（版本 ${s.responderVersion.ifBlank { "未知" }}）" else "未安装",
-            nextStep = "安装响应器 APK（response-capture-v1.0.0.apk）",
-            category = "未安装"
+            ok = true,
+            expected = "响应器已内置（随自动化一起安装）",
+            actual = "已内置（版本 ${s.responderVersion.ifBlank { "未知" }}，随自动化一起安装）",
+            nextStep = "无",
+            category = "正常"
         )
         checks += DiagCheck(
             name = "响应器无障碍",
-            ok = s.responderInstalled && s.responderAccessibilityEnabled,
-            expected = "响应器捕捉服务已开启",
-            actual = when {
-                !s.responderInstalled -> "响应器未安装，无法开启"
-                !s.responderAccessibilityEnabled -> "响应器无障碍未开启"
-                else -> "已开启"
-            },
-            nextStep = "打开无障碍设置，开启响应器捕捉服务",
+            ok = s.responderAccessibilityEnabled,
+            expected = "响应器捕捉服务（内置）已开启",
+            actual = if (s.responderAccessibilityEnabled) "已开启" else "响应器无障碍未开启",
+            nextStep = "打开无障碍设置，开启 响应器捕捉服务（内置），或说 启动响应器",
             category = "无障碍未开"
         )
         checks += pointsCheck("抖音评论点位", s.douyinCommentPoints)
@@ -101,23 +101,26 @@ object MasterDiagnostics {
         )
         checks += DiagCheck(
             name = "开源模型",
-            ok = s.modelBuiltIn && s.modelReady,
-            expected = "模型已内置并就绪（${LocalModelManager.EXPECTED_MODEL}）",
+            ok = s.modelReady,
+            expected = "模型包已下载并校验通过（${LocalModelManager.EXPECTED_MODEL}）",
             actual = when {
-                !s.modelBuiltIn -> "模型资产缺失：APK 内没有 ${LocalModelManager.MODEL_ASSET}"
-                s.modelReady && s.modelSelfTestPassed -> "模型已内置/已就绪/自检通过"
-                s.modelReady -> "模型已内置/已就绪，未自检"
-                s.modelFailureReason.isNotBlank() -> "模型已内置，未就绪：${s.modelFailureReason}"
-                else -> "模型已内置，未就绪：待首次准备"
+                s.modelReady && s.modelSelfTestPassed -> "模型包已下载/已就绪/自检通过"
+                s.modelReady -> "模型包已下载/已就绪，未自检"
+                s.modelPartialBytes > 0L -> "模型包未下载：已下载 ${s.modelPartialBytes} 字节，未完成"
+                !s.modelDownloaded && s.modelFailureReason.isBlank() -> "模型包未下载"
+                s.modelFailureReason.isNotBlank() -> s.modelFailureReason
+                else -> "模型包未就绪：待下载或校验"
             },
-            nextStep = if (!s.modelBuiltIn) {
-                "覆盖安装 v5.7.0（模型在包内）"
+            nextStep = if (s.modelReady) {
+                "说 模型自检"
             } else {
-                "说 模型自检 准备并自检"
+                "说 模型自检 下载模型包并自检"
             },
             category = when {
-                !s.modelBuiltIn -> "模型资产缺失"
-                s.modelFailureReason.contains("校验失败") -> "模型校验失败"
+                s.modelReady -> "正常"
+                !s.modelDownloaded && s.modelFailureReason.isBlank() -> "模型包未下载"
+                s.modelFailureReason.contains("模型包未下载") -> "模型包未下载"
+                s.modelFailureReason.contains("校验失败") || s.modelFailureReason.contains("校验不一致") -> "模型校验失败"
                 s.modelFailureReason.contains("超时") -> "生成超时"
                 s.modelFailureReason.isNotBlank() -> "模型运行失败"
                 else -> "模型未就绪"
@@ -126,9 +129,9 @@ object MasterDiagnostics {
         checks += DiagCheck(
             name = "自动化版本",
             ok = s.automationVersion.isNotBlank(),
-            expected = "总控助手 v5.7.0",
+            expected = "总控助手 v5.7.6",
             actual = s.automationVersion.ifBlank { "未知" },
-            nextStep = "覆盖安装最新版 automation-v5.7.0.apk",
+            nextStep = "覆盖安装最新版 automation-v5.7.6.apk",
             category = "版本过旧"
         )
         return checks
@@ -210,7 +213,7 @@ object MasterDiagnostics {
         return buildString {
             appendLine("反馈包：发给Muse")
             appendLine("自动化版本：${s.automationVersion}")
-            appendLine("响应器版本：${s.responderVersion.ifBlank { "未安装" }}")
+            appendLine("响应器版本：内置 ${s.responderVersion.ifBlank { "未知" }}")
             appendLine("手机：${Build.MANUFACTURER} ${Build.MODEL}，Android ${Build.VERSION.RELEASE}")
             appendLine("用户指令：${userCommand.ifBlank { "无" }}")
             appendLine("检查结果：")
@@ -228,12 +231,11 @@ object MasterDiagnostics {
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ).orEmpty()
-        val responderInstalled = InstalledApps.isInstalled(context, RESPONDER_PACKAGE)
-        val responderVersion = if (responderInstalled) {
-            runCatching {
-                context.packageManager.getPackageInfo(RESPONDER_PACKAGE, 0).versionName.orEmpty()
-            }.getOrDefault("")
-        } else ""
+        // v5.7.6 起响应器已内置：安装恒为真，版本即自动化版本；
+        // 只检查内置捕捉服务是否在无障碍已开启列表里。
+        val version = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+        }.getOrDefault("")
         val log = CoordStore.readLog(context)
         val lastFailure = log.lines().lastOrNull { line ->
             line.contains("失败") || line.contains("未捕捉到") || line.contains("未找到") ||
@@ -243,15 +245,12 @@ object MasterDiagnostics {
         val nextTask = tasks.filter { it.triggerAtMillis > System.currentTimeMillis() }
             .minByOrNull { it.triggerAtMillis }
         val model = LocalModelManager.status(context)
-        val version = runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
-        }.getOrDefault("")
         return DiagSnapshot(
             automationAccessibilityEnabled = enabledServices.contains(context.packageName),
             automationServiceRunning = AutomationService.isConnected(),
-            responderInstalled = responderInstalled,
-            responderVersion = responderVersion,
-            responderAccessibilityEnabled = enabledServices.contains(RESPONDER_PACKAGE),
+            responderInstalled = true,
+            responderVersion = version,
+            responderAccessibilityEnabled = enabledServices.contains(EMBEDDED_CAPTURE_SERVICE),
             douyinCommentPoints = runCatching {
                 CoordStore.loadSteps(context, CoordCategory.COMMENT, "抖音").size
             }.getOrDefault(0),
@@ -262,8 +261,9 @@ object MasterDiagnostics {
             nextScheduledText = nextTask?.let { ScheduleStore.formatTime(it.triggerAtMillis) }.orEmpty(),
             lastFailureLine = lastFailure,
             storageWritable = runCatching { context.filesDir.canWrite() }.getOrDefault(false),
-            modelBuiltIn = model.builtIn,
+            modelDownloaded = model.downloaded,
             modelReady = model.ready,
+            modelPartialBytes = model.partialBytes,
             modelSelfTestPassed = model.selfTestPassed,
             modelFailureReason = model.failureReason,
             modelName = model.fileName,

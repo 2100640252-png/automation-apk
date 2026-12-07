@@ -88,11 +88,12 @@ class MasterDiagnosticsTest {
         kuaishouCommentPoints = 3,
         scheduledTaskCount = 0,
         storageWritable = true,
-        modelBuiltIn = true,
+        modelDownloaded = true,
         modelReady = true,
+        modelPartialBytes = 0L,
         modelSelfTestPassed = true,
         modelName = "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-        automationVersion = "5.7.0"
+        automationVersion = "5.7.2"
     )
 
     @Test
@@ -102,10 +103,12 @@ class MasterDiagnosticsTest {
     }
 
     @Test
-    fun missingResponder_classifiedAsNotInstalled() {
-        val s = healthy().copy(responderInstalled = false, responderAccessibilityEnabled = false)
+    fun missingResponderAccessibility_classified() {
+        // v5.7.6 起响应器已内置：安装恒为真，只剩“响应器无障碍”可能缺失。
+        val s = healthy().copy(responderInstalled = true, responderAccessibilityEnabled = false)
         val missing = MasterDiagnostics.missing(s)
-        assertTrue(missing.any { it.name == "响应器安装" && it.category == "未安装" })
+        assertTrue(missing.none { it.name == "响应器安装" })
+        assertTrue(missing.any { it.name == "响应器无障碍" && it.category == "无障碍未开" })
         assertTrue(MasterDiagnostics.commentPrecheckMissing(s).isNotEmpty())
     }
 
@@ -132,9 +135,9 @@ class MasterDiagnosticsTest {
     }
 
     @Test
-    fun modelAssetMissing_classified() {
-        val s = healthy().copy(modelBuiltIn = false, modelReady = false)
-        assertTrue(MasterDiagnostics.missing(s).any { it.category == "模型资产缺失" })
+    fun modelPackMissing_classified() {
+        val s = healthy().copy(modelDownloaded = false, modelReady = false)
+        assertTrue(MasterDiagnostics.missing(s).any { it.category == "模型包未下载" })
         assertTrue(MasterDiagnostics.commentPrecheckMissing(s).isEmpty())
     }
 
@@ -149,7 +152,7 @@ class MasterDiagnosticsTest {
 
     @Test
     fun renderStatus_hasAllSections() {
-        val text = MasterDiagnostics.renderStatus(healthy().copy(responderInstalled = false))
+        val text = MasterDiagnostics.renderStatus(healthy().copy(responderAccessibilityEnabled = false))
         assertTrue(text.contains("当前状态"))
         assertTrue(text.contains("缺什么"))
         assertTrue(text.contains("运行还缺什么"))
