@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -102,6 +103,11 @@ private fun AppScreen() {
             refresh++
         }
     }
+    // 打开软件自动检测模型：缺失/部分下载/未校验时自动开始模型前台下载，
+    // 不用等用户说 模型自检；加载安装在总控里做。
+    LaunchedEffect("modelAutoDownload") {
+        LocalModelManager.maybeAutoStartModelDownload(context)
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -131,7 +137,8 @@ private fun AppScreen() {
             TabButton("搜索", tab == 2) { tab = 2 }
             TabButton("助手消息", tab == 3) { tab = 3 }
             TabButton("预定", tab == 4) { tab = 4 }
-            TabButton("日志", tab == 5) { tab = 5 }
+            TabButton("连续发送", tab == 5) { tab = 5 }
+            TabButton("日志", tab == 6) { tab = 6 }
         }
         Spacer(Modifier.height(10.dp))
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
@@ -141,6 +148,7 @@ private fun AppScreen() {
                 2 -> CategoryPage(context, CoordCategory.SEARCH, refresh) { refresh++ }
                 3 -> CategoryPage(context, CoordCategory.ASSISTANT_MESSAGE, refresh) { refresh++ }
                 4 -> SchedulePage(context, refresh) { refresh++ }
+                5 -> CommentQueuePage(context, refresh) { refresh++ }
                 else -> LogPage(context, refresh) { refresh++ }
             }
         }
@@ -174,6 +182,8 @@ private fun StatusCard(context: Context, refresh: Int) {
                 fontWeight = FontWeight.Bold
             )
             Text(AutomationService.statusLine, color = SubText, fontSize = 13.sp)
+            Text(LearnedCommentStore.summary(context, "抖音"), color = SubText, fontSize = 12.sp)
+            Text(LearnedCommentStore.summary(context, "快手"), color = SubText, fontSize = 12.sp)
             Spacer(Modifier.height(6.dp))
             var updateStatus by remember { mutableStateOf("更新：未检查") }
             var updateInfo by remember { mutableStateOf(UpdateInfo("更新：未检查")) }
@@ -264,6 +274,232 @@ private fun SmallAction(label: String, onClick: () -> Unit) {
         colors = ButtonDefaults.buttonColors(containerColor = AccentDark, contentColor = Color.White),
         shape = RoundedCornerShape(8.dp)
     ) { Text(label, fontSize = 13.sp) }
+}
+
+
+@Composable
+private fun CommentQueuePage(context: Context, refresh: Int, bump: () -> Unit) {
+    var state by remember(refresh) { mutableStateOf(CommentQueueStore.load(context)) }
+    var platform by remember { mutableStateOf("抖音") }
+    var link by remember { mutableStateOf("") }
+    var content by remember { mutableStateOf("") }
+    var intervalText by remember(refresh) { mutableStateOf(state.intervalSeconds.toString()) }
+    var editingId by remember { mutableStateOf<Long?>(null) }
+    var showConfirm by remember { mutableStateOf(false) }
+
+    fun persist(next: CommentQueueState) {
+        state = next
+        if (!CommentQueueStore.save(context, next)) {
+            Toast.makeText(context, "队列保存失败，未读回确认", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    Text("连续发送队列", color = MainText, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+    Text(
+        "自己添加链接和评论内容，确认后一条一条发：验证发送成功才进下一条，" +
+            "失败/验证码/未验证立即停。已验证条目不重发，杀掉重开队列还在。",
+        color = SubText, fontSize = 12.sp
+    )
+    Spacer(Modifier.height(6.dp))
+    Text(state.progressText(), color = Accent, fontSize = 13.sp)
+    Spacer(Modifier.height(8.dp))
+    listOf("抖音", "快手", "小红书", "B站", "TikTok", "YouTube", "X/推特")
+        .chunked(4).forEach { rowLabels ->
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        rowLabels.forEach { label ->
+            Button(
+                onClick = { platform = label },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (platform == label) Accent else SurfaceColor,
+                    contentColor = Color.White
+                ),
+                shape = RoundedCornerShape(8.dp)
+            ) { Text(label, fontSize = 13.sp) }
+        }
+    }
+    }
+    Spacer(Modifier.height(6.dp))
+    OutlinedTextField(
+        value = link,
+        onValueChange = { link = it },
+        label = { Text("视频链接（可空，空=当前视频）") },
+        modifier = Modifier.fillMaxWidth()
+    )
+    Spacer(Modifier.height(6.dp))
+    OutlinedTextField(
+        value = content,
+        onValueChange = { content = it },
+        label = { Text("评论内容") },
+        modifier = Modifier.fillMaxWidth()
+    )
+    Spacer(Modifier.height(6.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SmallAction(if (editingId == null) "添加到队列" else "保存修改") {
+            if (content.isBlank()) {
+                Toast.makeText(context, "先填评论内容", Toast.LENGTH_SHORT).show()
+            } else {
+                val now = System.currentTimeMillis()
+                val next = if (editingId == null) {
+                    state.copy(
+                        items = state.items + CommentQueueItem(
+                            id = now,
+                            platform = platform,
+                            link = link.trim(),
+                            content = content.trim(),
+                            updatedAtMillis = now
+                        )
+                    )
+                } else {
+                    state.copy(
+                        items = state.items.map {
+                            if (it.id == editingId) {
+                                it.copy(
+                                    platform = platform,
+                                    link = link.trim(),
+                                    content = content.trim(),
+                                    status = QueueItemStatus.PENDING,
+                                    failureReason = "",
+                                    updatedAtMillis = now
+                                )
+                            } else {
+                                it
+                            }
+                        }
+                    )
+                }
+                persist(next)
+                editingId = null
+                link = ""
+                content = ""
+                Toast.makeText(context, "已保存到连续发送队列", Toast.LENGTH_SHORT).show()
+            }
+        }
+        if (editingId != null) {
+            SmallAction("取消编辑") {
+                editingId = null
+                link = ""
+                content = ""
+            }
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedTextField(
+            value = intervalText,
+            onValueChange = { intervalText = it.filter { ch -> ch.isDigit() }.take(4) },
+            label = { Text("每条间隔（秒）") },
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = {
+            val seconds = intervalText.toIntOrNull()?.coerceIn(1, 3600) ?: 5
+            intervalText = seconds.toString()
+            persist(state.copy(intervalSeconds = seconds))
+            Toast.makeText(context, "间隔已保存：$seconds 秒", Toast.LENGTH_SHORT).show()
+        }) { Text("保存间隔", fontSize = 12.sp) }
+    }
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SmallAction("开始连续发送") {
+            val blockMessage = state.startBlockMessage()
+            if (blockMessage != null) {
+                Toast.makeText(context, blockMessage, Toast.LENGTH_SHORT).show()
+            } else {
+                showConfirm = true
+            }
+        }
+        SmallAction("暂停队列") { AutomationService.instance?.pauseCommentQueue() }
+        SmallAction("停止队列") { AutomationService.instance?.stopCommentQueue() }
+    }
+    Spacer(Modifier.height(6.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        SmallAction("清除已完成") { persist(state.clearVerified()) }
+        SmallAction("刷新状态") {
+            state = CommentQueueStore.load(context)
+            bump()
+        }
+    }
+    if (showConfirm) {
+        AlertDialog(
+            onDismissRequest = { showConfirm = false },
+            title = { Text("确认开始连续发送") },
+            text = {
+                Text(
+                    "${state.progressText()}。将从第一条待发送/失败条目开始，" +
+                        "一条验证成功才进下一条，失败立即停。确认开始？"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showConfirm = false
+                    val service = AutomationService.instance
+                    if (service == null) {
+                        Toast.makeText(context, "先开无障碍：自动化屏幕控制", Toast.LENGTH_LONG).show()
+                    } else {
+                        service.startCommentQueue()
+                    }
+                }) { Text("确认开始") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+    Spacer(Modifier.height(10.dp))
+    if (state.items.isEmpty()) {
+        Text("队列为空：选平台，填链接（可空）和评论内容，点添加到队列。", color = SubText, fontSize = 13.sp)
+    }
+    state.items.forEachIndexed { index, item ->
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SurfaceColor),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+        ) {
+            Column(modifier = Modifier.padding(10.dp)) {
+                Text(
+                    "第${index + 1}条 · ${item.platform} · ${item.status.label}",
+                    color = if (item.status == QueueItemStatus.VERIFIED) Accent else MainText,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text("内容：${item.content}", color = MainText, fontSize = 13.sp)
+                Text(
+                    if (item.link.isBlank()) "链接：当前视频" else "链接：${item.link}",
+                    color = SubText, fontSize = 12.sp
+                )
+                if (item.failureReason.isNotBlank()) {
+                    Text("失败原因：${item.failureReason.take(200)}", color = Color(0xFFF87171), fontSize = 12.sp)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    TextButton(onClick = {
+                        editingId = item.id
+                        platform = item.platform
+                        link = item.link
+                        content = item.content
+                    }) { Text("编辑", fontSize = 12.sp) }
+                    TextButton(onClick = { persist(state.move(item.id, -1)) }) {
+                        Text("上移", fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { persist(state.move(item.id, 1)) }) {
+                        Text("下移", fontSize = 12.sp)
+                    }
+                    TextButton(onClick = {
+                        persist(
+                            state.withItem(
+                                item.copy(
+                                    status = QueueItemStatus.PENDING,
+                                    failureReason = "",
+                                    updatedAtMillis = System.currentTimeMillis()
+                                )
+                            )
+                        )
+                    }) { Text("重置待发送", fontSize = 12.sp) }
+                    TextButton(onClick = { persist(state.remove(item.id)) }) {
+                        Text("删除", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

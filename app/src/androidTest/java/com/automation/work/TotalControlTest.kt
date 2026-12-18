@@ -93,7 +93,7 @@ class MasterDiagnosticsTest {
         modelPartialBytes = 0L,
         modelSelfTestPassed = true,
         modelName = "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-        automationVersion = "5.7.2"
+        automationVersion = "5.7.8"
     )
 
     @Test
@@ -103,13 +103,19 @@ class MasterDiagnosticsTest {
     }
 
     @Test
-    fun missingResponderAccessibility_classified() {
-        // v5.7.6 起响应器已内置：安装恒为真，只剩“响应器无障碍”可能缺失。
-        val s = healthy().copy(responderInstalled = true, responderAccessibilityEnabled = false)
+    fun responderOffAndNoPoints_notMissingOrBlocking() {
+        // v5.7.8 单服务识别：响应器未开、无保存点位都不算缺项、不阻断评论。
+        val s = healthy().copy(
+            responderInstalled = false,
+            responderAccessibilityEnabled = false,
+            douyinCommentPoints = 0,
+            kuaishouCommentPoints = 0
+        )
         val missing = MasterDiagnostics.missing(s)
-        assertTrue(missing.none { it.name == "响应器安装" })
-        assertTrue(missing.any { it.name == "响应器无障碍" && it.category == "无障碍未开" })
-        assertTrue(MasterDiagnostics.commentPrecheckMissing(s).isNotEmpty())
+        assertTrue(missing.none { it.name.contains("响应器") })
+        assertTrue(missing.none { it.category == "点位缺失" })
+        assertTrue(MasterDiagnostics.commentPrecheckMissing(s).isEmpty())
+        assertTrue(MasterDiagnostics.renderStatus(s).contains("无需响应器"))
     }
 
     @Test
@@ -120,10 +126,9 @@ class MasterDiagnosticsTest {
     }
 
     @Test
-    fun pointsMissing_classifiedButNotBlockingPrecheck() {
-        val s = healthy().copy(douyinCommentPoints = 0)
-        assertTrue(MasterDiagnostics.missing(s).any { it.category == "点位缺失" })
-        // 点位缺失不阻断评论执行前检查：响应器会在执行时捕捉
+    fun pointsMissing_notClassifiedAsMissing() {
+        val s = healthy().copy(douyinCommentPoints = 0, kuaishouCommentPoints = 0)
+        assertTrue(MasterDiagnostics.missing(s).none { it.category == "点位缺失" })
         assertTrue(MasterDiagnostics.commentPrecheckMissing(s).isEmpty())
     }
 
@@ -152,7 +157,7 @@ class MasterDiagnosticsTest {
 
     @Test
     fun renderStatus_hasAllSections() {
-        val text = MasterDiagnostics.renderStatus(healthy().copy(responderAccessibilityEnabled = false))
+        val text = MasterDiagnostics.renderStatus(healthy())
         assertTrue(text.contains("当前状态"))
         assertTrue(text.contains("缺什么"))
         assertTrue(text.contains("运行还缺什么"))

@@ -22,7 +22,8 @@ enum class MasterIntentType(val label: String) {
     OPEN_SETTINGS("打开无障碍设置"),
     MODEL_STATUS("模型包状态"),
     MODEL_SELF_TEST("模型自检"),
-    RESPONDER_START("启动响应器"),
+    RESPONDER_START("响应器说明"),
+    RECOGNIZE_BUTTONS("识别按钮"),
     GREETING("问候"),
     HELP("帮助"),
     DELEGATE("执行指令"),
@@ -69,6 +70,9 @@ object TotalControlBrain {
     private val responderTriggers = listOf(
         "启动响应器", "安装响应器", "响应器启动", "打开响应器", "装响应器"
     )
+    private val recognizeTriggers = listOf(
+        "识别按钮", "识别控件", "看看按钮", "按钮识别", "识别评论按钮"
+    )
     private val greetingTriggers = listOf(
         "你好", "您好", "hello", "hi"
     )
@@ -76,7 +80,11 @@ object TotalControlBrain {
         "帮助", "你能做什么", "怎么用", "使用说明", "功能"
     )
 
-    fun parse(rawInput: String, candidates: List<AppCandidate> = emptyList()): MasterIntent {
+    fun parse(
+        rawInput: String,
+        candidates: List<AppCandidate> = emptyList(),
+        lastSimpleTask: SimpleTask? = null
+    ): MasterIntent {
         val raw = rawInput.trim()
         if (raw.isBlank()) {
             return MasterIntent(
@@ -93,21 +101,25 @@ object TotalControlBrain {
         val recapture = raw.contains("重新捕捉") || raw.contains("重新捕获")
         val replay = raw.contains("回放") || raw.contains("用记住的点位") || raw.contains("按记住的点位")
 
-        // 响应器触发词必须在委托意图之前拦下：“启动响应器”会被打开软件正则
-        // （打开|开启|启动）误判成打开软件，直接开响应器应用而不是走启动/检测流程。
+        // 识别/旧响应器触发词必须在委托意图之前拦下，避免被打开软件正则误判。
+        if (recognizeTriggers.any { raw.contains(it) }) {
+            return MasterIntent(MasterIntentType.RECOGNIZE_BUTTONS, raw)
+        }
         if (responderTriggers.any { raw.contains(it) }) {
             return MasterIntent(MasterIntentType.RESPONDER_START, raw)
         }
 
         // 执行类指令优先委托：含评论/消息/搜索/打开软件槽位时先解析执行意图，
         // 避免「重新捕捉后打开抖音发送X」被误判为纯切换指令。
-        val delegate = LocalIntentEngine.parse(raw, candidates)
+        val delegate = LocalIntentEngine.parse(raw, candidates, lastSimpleTask)
         if (delegate.executable &&
             delegate.type in setOf(
                 AssistantIntentType.COMMENT,
                 AssistantIntentType.MESSAGE,
                 AssistantIntentType.BAIDU_SEARCH,
+                AssistantIntentType.PLATFORM_SEARCH,
                 AssistantIntentType.OPEN_APP,
+                AssistantIntentType.PLAN,
                 AssistantIntentType.LIST_APPS
             )
         ) {
@@ -165,14 +177,15 @@ object TotalControlBrain {
     }
 
     fun helpText(): String = buildString {
-        appendLine("我是总控助手，统一管自动化和响应器。你可以直接说：")
-        appendLine("· 检查状态 / 缺什么 / 为什么失败：我查权限、响应器、点位、版本和最近失败，逐项告诉你缺什么和下一步")
-        appendLine("· 打开抖音发送测试内容：我先做执行前检查，齐了再让你确认，响应器捕捉点位，自动化发送并记住")
+        appendLine("我是总控助手，自动化单服务识别按钮。你可以直接说：")
+        appendLine("· 检查状态 / 缺什么 / 为什么失败：我查自动化权限、单服务识别、版本和最近失败，逐项告诉你缺什么和下一步")
+        appendLine("· 识别按钮：在抖音/快手视频页只报告搜索/点赞/评论/收藏/分享/发送的位置和证据，不点击")
+        appendLine("· 打开抖音发送测试内容：我先做执行前检查，齐了再让你确认，单服务语义识别按钮后发送")
         appendLine("· 打开百度搜索天气、打开微信给张三发消息你好、打开快手")
-        appendLine("· 重新捕捉 / 回放记住点位：切换下一次评论的点位方式")
+        appendLine("· 重新识别：下一次评论只用语义识别，不用保存点位兜底")
         appendLine("· 停止任务、打开无障碍设置、反馈给Muse（生成反馈包，你复制或分享发给我）")
         appendLine("· 模型自检：检查内置开源模型是否就绪并知道自己的总控任务")
-        appendLine("· 启动响应器：响应器已内置，帮你开捕捉服务（内置）、测它有没有回包")
+        appendLine("· 无需响应器、无需标点：只开自动化屏幕控制")
         append("发送类动作一次只发一条，确认后才执行；没验证成功我不会报成功。")
     }
 
@@ -183,6 +196,44 @@ object TotalControlBrain {
     fun passesChatGate(text: String): Boolean =
         text.contains("总控") &&
             (text.contains("检查") || text.contains("诊断") || text.contains("反馈"))
+
+    /** 像不像自由提问（不是指令）：含疑问词/问号时直接走模型问答，不先猜意图。 */
+    fun isQuestionLike(text: String): Boolean {
+        val t = text.trim()
+        if (t.isBlank()) return false
+        if (t.contains("?") || t.contains("？")) return true
+        return listOf(
+            "什么", "为什么", "怎么", "如何", "谁", "哪", "吗", "呢", "多少",
+            "介绍", "解释", "讲讲", "说说", "聊聊", "写一", "帮我写"
+        ).any { t.contains(it) }
+    }
+
+    /**
+     * 模型自由问答的合理性过滤（不套总控门槛）：非空、长度上限、
+     * 明显复读/乱码拦截。返回可显示的文本，拦截时返回 null。
+     */
+    fun sanitizeModelAnswer(raw: String): String? {
+        val text = raw
+            .replace("<|im_end|>", "")
+            .replace("<|im_start|>", "")
+            .trim()
+        if (text.isBlank()) return null
+        if (text.length > 1000) return text.take(1000).trim().ifBlank { null }
+        val badChars = text.count { it == '�' || (it.code < 32 && it != '\n' && it != '\t') }
+        if (badChars > text.length / 10 + 2) return null
+        val lines = text.lines().map { it.trim() }.filter { it.isNotBlank() }
+        if (lines.size >= 3) {
+            val mostRepeated = lines.groupingBy { it }.eachCount().values.maxOrNull() ?: 0
+            if (mostRepeated >= 3) return null
+        }
+        // 同一短片段占满全文的复读（如“好好好好…”）
+        if (text.length >= 40) {
+            val chunk = text.take(8)
+            val occurrences = text.windowed(8).count { it == chunk }
+            if (occurrences > text.length / 16) return null
+        }
+        return text
+    }
 
     /**
      * 解析模型输出的受限意图 JSON。只接受总控类意图；

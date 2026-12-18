@@ -48,6 +48,7 @@ class EmbeddedCaptureService : AccessibilityService() {
         EmbeddedPointMatcher.STEP_COMMENT_ENTRY -> "评论点"
         EmbeddedPointMatcher.STEP_INPUT -> "输入点"
         EmbeddedPointMatcher.STEP_SEND -> "发送点"
+        EmbeddedPointMatcher.STEP_SEARCH_ENTRY -> "搜索点"
         else -> step
     }
 

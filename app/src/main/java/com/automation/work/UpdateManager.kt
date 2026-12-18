@@ -91,6 +91,25 @@ object UpdateDownloadLogic {
         else -> 30_000L
     }
 
+    /** 版本号比较：tag v5.9.2 与当前 5.9.1 逐段比，全部数字段参与。 */
+    fun compareVersions(a: String, b: String): Int {
+        fun parts(v: String) = v.trim().removePrefix("v").removePrefix("V")
+            .split(".").map { it.takeWhile { c -> c.isDigit() }.toIntOrNull() ?: 0 }
+        val pa = parts(a); val pb = parts(b)
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val d = (pa.getOrElse(i) { 0 }).compareTo(pb.getOrElse(i) { 0 })
+            if (d != 0) return d
+        }
+        return 0
+    }
+
+    /** 下载镜像轮换：直连优先，失败换镜像，校验值不变。 */
+    fun mirrorUrls(url: String): List<String> = listOf(
+        url,
+        "https://gh-proxy.com/$url",
+        "https://ghfast.top/$url"
+    ).distinct()
+
     fun progressPercent(downloadedBytes: Long, totalBytes: Long): Int =
         if (totalBytes > 0L) ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else -1
 
@@ -148,8 +167,13 @@ object UpdateManager {
                 CoordStore.appendLog(context, "检查更新失败：最新发布没有 APK 附件")
                 return UpdateInfo("更新：没找到安装包")
             }
+            val currentVersion = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+            }.getOrDefault("")
             val currentDigest = sha256(File(context.applicationInfo.sourceDir))
-            if (digest.isNotBlank() && digest == currentDigest) {
+            if (UpdateDownloadLogic.compareVersions(tag, currentVersion) <= 0) {
+                UpdateInfo("更新：已是最新（当前 $currentVersion，最新发布 $tag）")
+            } else if (digest.isNotBlank() && digest == currentDigest) {
                 UpdateInfo("更新：已是最新（$tag）")
             } else {
                 CoordStore.appendLog(context, "检查更新：发现新版 $tag（大小 $size 字节）")
@@ -202,9 +226,15 @@ object UpdateManager {
         }
 
         var lastCategory = "连接中断"
+        val mirrors = UpdateDownloadLogic.mirrorUrls(info.url)
         for (attempt in 1..MAX_ATTEMPTS) {
             try {
-                downloadOnce(context, info, partial, onProgress)
+                val mirrorInfo = info.copy(url = mirrors[(attempt - 1) % mirrors.size])
+                if (attempt > 1) {
+                    CoordStore.appendLog(context, "更新下载换镜像重试（第 $attempt 次）：${mirrorInfo.url}")
+                    setStatus("更新：换镜像续传中（第 $attempt 次）", onProgress)
+                }
+                downloadOnce(context, mirrorInfo, partial, onProgress)
                 val verifyError = UpdateDownloadLogic.verify(partial, info.sizeBytes, info.sha256)
                 if (verifyError != null) {
                     val downloaded = partial.length()

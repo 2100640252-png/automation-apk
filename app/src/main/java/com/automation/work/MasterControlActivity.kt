@@ -54,7 +54,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 总控助手：一个聊天面板，统一接管、监听、控制自动化与响应器。
+ * 总控助手：一个聊天面板，单服务识别按钮并控制自动化。
  *
  * 用户只在这里说话：查状态、问缺什么、问为什么失败、下执行指令、
  * 停止、重新捕捉、生成反馈包。执行前先做诊断检查，缺前提就报缺项，
@@ -67,7 +67,7 @@ private val MasterAccent = Color(0xFF14B8A6)
 private val MasterText = Color(0xFFF1F5F9)
 private val MasterSubText = Color(0xFF94A3B8)
 
-private enum class ChatKind { TEXT, CONFIRM_COMMENT, CONFIRM_MESSAGE, FEEDBACK }
+private enum class ChatKind { TEXT, CONFIRM_COMMENT, CONFIRM_MESSAGE, CONFIRM_PLAN, FEEDBACK }
 
 private data class ChatMsg(
     val fromUser: Boolean,
@@ -76,7 +76,8 @@ private data class ChatMsg(
     val platform: String = "",
     val recipient: String = "",
     val content: String = "",
-    val link: String = ""
+    val link: String = "",
+    val planSteps: List<PlanStep> = emptyList()
 )
 
 private object MasterChatStore {
@@ -149,8 +150,7 @@ private fun MasterChatScreen() {
                 listOf(
                     ChatMsg(
                         fromUser = false,
-                        text = "我是总控助手，统一管自动化和响应器。先说 检查状态，我告诉你缺什么；" +
-                            "或直接说 打开抖音发送测试内容。"
+                        text = "直接说短的就行，例如：抖音GPT评论plus128。说 再来一条 就重复上次，换快手 就换平台。"
                     )
                 )
             }
@@ -160,6 +160,9 @@ private fun MasterChatScreen() {
     var forceRecapture by remember { mutableStateOf(false) }
     var lastCommand by remember { mutableStateOf("") }
     var lastResult by remember { mutableStateOf(AssistantResultStore.result(context)) }
+    var reviewStatus by remember {
+        mutableStateOf(AutomationService.instance?.reviewSessionStatus())
+    }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
@@ -174,6 +177,7 @@ private fun MasterChatScreen() {
     LaunchedEffect(Unit) {
         while (true) {
             delay(1000)
+            reviewStatus = AutomationService.instance?.reviewSessionStatus()
             val current = AssistantResultStore.result(context)
             if (current.isNotBlank() && current != lastResult) {
                 lastResult = current
@@ -245,6 +249,25 @@ private fun MasterChatScreen() {
                     requireService("百度搜索")?.assistantBaiduSearch(parsed.query.orEmpty())
                 }
             }
+            AssistantIntentType.PLATFORM_SEARCH -> {
+                if (!parsed.executable) {
+                    reply(parsed.failureReason)
+                } else {
+                    reply(
+                        "已识别平台：${parsed.platformLabel}，在该平台内搜索「${parsed.query}」" +
+                            (if (parsed.openFirstResult) "，然后点击第一个搜索结果" else "") +
+                            "（不走百度）"
+                    )
+                    requireService("平台搜索")?.assistantPlatformSearch(
+                        parsed.platformLabel.orEmpty(),
+                        parsed.packageName,
+                        parsed.appName ?: parsed.platformLabel.orEmpty(),
+                        parsed.query.orEmpty(),
+                        parsed.openFirstResult,
+                        parsed.commentAfterSearch.orEmpty()
+                    )
+                }
+            }
             AssistantIntentType.MESSAGE -> {
                 val snap = MasterDiagnostics.snapshot(context)
                 if (!snap.automationServiceRunning) {
@@ -276,7 +299,7 @@ private fun MasterChatScreen() {
                     append(
                         ChatMsg(
                             fromUser = false,
-                            text = "评论发送确认（一次只发一条，确认后响应器捕捉点位、自动化发送并记住）",
+                            text = "评论发送确认（一次只发一条，确认后单服务语义识别按钮并发送）",
                             kind = ChatKind.CONFIRM_COMMENT,
                             platform = parsed.platformLabel.orEmpty(),
                             content = parsed.message.orEmpty(),
@@ -284,6 +307,34 @@ private fun MasterChatScreen() {
                         )
                     )
                     if (recapture) forceRecapture = true
+                }
+            }
+            AssistantIntentType.PLAN -> {
+                if (!parsed.executable) {
+                    if (parsed.planSteps.isNotEmpty()) {
+                        append(
+                            ChatMsg(
+                                fromUser = false,
+                                text = parsed.failureReason,
+                                kind = ChatKind.CONFIRM_PLAN,
+                                planSteps = parsed.planSteps
+                            )
+                        )
+                    } else {
+                        reply(parsed.failureReason)
+                    }
+                } else {
+                    val simple = parsed.simpleTask
+                    if (simple != null) {
+                        SimpleTaskStore.save(context, simple)
+                        reply("开始：${simple.oneLine()}")
+                    } else {
+                        reply(
+                            (if (parsed.planNotice.isNotBlank()) parsed.planNotice + "\n" else "") +
+                                "开始：" + parsed.planSteps.joinToString(" → ") { it.describe() }
+                        )
+                    }
+                    requireService("多步计划")?.executeCommandPlan(parsed.planSteps)
                 }
             }
             else -> reply(parsed.failureReason.ifBlank { "指令未识别；下一步：说 帮助 看可用指令" })
@@ -415,62 +466,32 @@ private fun MasterChatScreen() {
     }
 
     /**
-     * 一键启动响应器（v5.7.6 起响应器已内置，随软件一起安装，不再需要单独装 APK）：
-     * 内置捕捉服务未开 -> 直达无障碍设置，点名“响应器捕捉服务（内置）”；
-     * 已开 -> 发 ping（内置优先，独立响应器兜底），10 秒内有回包才算启动成功，
-     * 否则报“响应器无响应”并写明哪一步失败（请求发不出 / 超时无回包）。
+     * v5.7.8 起无需响应器：旧“启动响应器”指令只说明单服务识别状态，
+     * 不再要求开启第二个无障碍服务。
      */
     fun startResponder() {
-        scope.launch {
-            val snap = MasterDiagnostics.snapshot(context)
-            if (!snap.responderAccessibilityEnabled) {
-                reply(
-                    "内置响应器捕捉服务未开启；" +
-                        "下一步：正在打开无障碍设置，找到“响应器捕捉服务（内置）”并开启，回来再说 启动响应器。"
+        val snap = MasterDiagnostics.snapshot(context)
+        if (snap.automationAccessibilityEnabled && snap.automationServiceRunning) {
+            reply("无需响应器：自动化屏幕控制单服务已就绪，可直接识别搜索/评论/点赞/收藏/分享/发送，也无需标点。")
+            CoordStore.appendLog(context, "响应器说明：单服务识别已就绪，无需响应器")
+        } else {
+            reply("无需响应器；现在只缺自动化屏幕控制。正在打开无障碍设置，只开启“自动化屏幕控制”即可。")
+            CoordStore.appendLog(context, "响应器说明：只缺自动化屏幕控制，打开无障碍设置")
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
-                CoordStore.appendLog(context, "响应器启动：内置捕捉服务未开启，打开无障碍设置")
-                runCatching {
-                    context.startActivity(
-                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }.onFailure {
-                    reply("打开无障碍设置失败：${it.message}；下一步：手动到系统设置→无障碍，开启 响应器捕捉服务（内置）")
-                }
-                return@launch
-            }
-            val requestId = "${ResponderPointReceiver.PING_PREFIX}${System.currentTimeMillis()}"
-            ResponderPing.reset(requestId)
-            reply("内置响应器捕捉服务已开启，正在 ping 测试它有没有回包…")
-            val route = CaptureRouter.requestStep(
-                context, requestId, ResponderPointReceiver.STEP_PING, "", ""
-            )
-            if (route is CaptureRouter.Route.Unavailable) {
-                reply("响应器无响应（${route.reason}）")
-                CoordStore.appendLog(context, "响应器启动失败：${route.reason} request_id=$requestId")
-                return@launch
-            }
-            val via = if (route is CaptureRouter.Route.Embedded) "内置响应器" else "独立响应器"
-            val deadline = System.currentTimeMillis() + 10_000L
-            var replied = false
-            while (System.currentTimeMillis() < deadline) {
-                if (ResponderPing.replied(requestId)) {
-                    replied = true
-                    break
-                }
-                delay(250L)
-            }
-            if (replied) {
-                reply("响应器已启动（$via）：捕捉服务已开启，ping 有回包（${ResponderPing.lastSample.ifBlank { "无可见文字" }}）。可以发评论指令了。")
-                CoordStore.appendLog(context, "响应器已启动（$via）：ping 有回包 request_id=$requestId")
-            } else {
-                reply(
-                    "响应器无响应（期望=10秒内回包 request_id=$requestId，实际=超时）；" +
-                        "下一步：到系统设置→无障碍，关掉再重开 响应器捕捉服务（内置），或重启手机后重试"
-                )
-                CoordStore.appendLog(context, "响应器启动失败：ping 超时 request_id=$requestId")
+            }.onFailure {
+                reply("打开无障碍设置失败：${it.message}；下一步：手动到系统设置→无障碍，只开启 自动化屏幕控制")
             }
         }
+    }
+
+    fun recognizeButtons() {
+        val service = requireService("识别按钮") ?: return
+        reply("正在识别当前前台按钮（只报告证据，不点击）…")
+        service.recognizeButtonsReport()
     }
 
     fun routeMaster(intent: MasterIntent, text: String) {
@@ -494,8 +515,9 @@ private fun MasterChatScreen() {
                 reply(LocalModelManager.status(context).describe())
             MasterIntentType.MODEL_SELF_TEST -> runModelSelfTest()
             MasterIntentType.RESPONDER_START -> startResponder()
+            MasterIntentType.RECOGNIZE_BUTTONS -> recognizeButtons()
             MasterIntentType.GREETING ->
-                reply("你好，我是总控助手，统一管自动化和响应器。你可以直接说 检查状态、启动响应器、模型自检，或 打开抖音发送测试内容。")
+                reply("你好，我是总控助手，自动化单服务识别按钮。你可以直接说 检查状态、识别按钮、模型自检，或 打开抖音发送测试内容。")
             MasterIntentType.HELP -> reply(TotalControlBrain.helpText())
             MasterIntentType.STOP -> {
                 val service = AutomationService.instance
@@ -508,7 +530,7 @@ private fun MasterChatScreen() {
                 CoordStore.appendLog(context, "总控停止任务")
             }
             MasterIntentType.OPEN_SETTINGS -> {
-                reply("正在打开无障碍设置：开启 自动化屏幕控制 和响应器捕捉服务后回来再说 检查状态。")
+                reply("正在打开无障碍设置：只开启 自动化屏幕控制 后回来再说 检查状态。")
                 runCatching {
                     context.startActivity(
                         Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
@@ -520,22 +542,26 @@ private fun MasterChatScreen() {
             }
             MasterIntentType.RECAPTURE -> {
                 forceRecapture = true
-                reply("已切换：下一次评论重新捕捉点位（不回放旧点位）。")
+                reply("已切换：下一次评论重新识别，只用单服务语义识别，不用保存点位兜底。")
             }
             MasterIntentType.REPLAY -> {
                 forceRecapture = false
                 val snap = MasterDiagnostics.snapshot(context)
                 reply(
-                    "已切换：下一次评论回放记住的点位。当前抖音点位 ${snap.douyinCommentPoints} 步、" +
-                        "快手点位 ${snap.kuaishouCommentPoints} 步；点位不够时会自动重新捕捉一次。"
+                    "已切换：下一次评论仍先单服务语义识别；保存点位只在识别不到时兜底。" +
+                        "当前抖音兜底 ${snap.douyinCommentPoints} 步、快手兜底 ${snap.kuaishouCommentPoints} 步。"
                 )
             }
             MasterIntentType.FEEDBACK -> {
-                val pkg = MasterDiagnostics.buildFeedbackPackage(
-                    context, MasterDiagnostics.snapshot(context), lastCommand
-                )
-                append(ChatMsg(fromUser = false, text = pkg, kind = ChatKind.FEEDBACK))
-                summarizeWithModel(pkg)
+                // 一键内部通道：生成/复制/保存后直接打开分享入口，优先 Muse。
+                val result = runCatching { FeedbackChannel.send(context, lastCommand) }
+                result.onSuccess {
+                    append(ChatMsg(fromUser = false, text = it.text, kind = ChatKind.FEEDBACK))
+                    reply(it.message)
+                    CoordStore.appendLog(context, "反馈通道：${it.message}")
+                }.onFailure {
+                    reply("反馈包生成失败：${it.message}；下一步：重试 反馈给Muse")
+                }
             }
             MasterIntentType.DELEGATE -> {
                 val parsed = intent.delegate
@@ -551,13 +577,41 @@ private fun MasterChatScreen() {
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+    /**
+     * 不是指令的话走模型：像提问的直接自由问答；不像提问的先让模型猜总控意图，
+     * 猜不出再自由问答。模型已安装就必须真正回答，不再回老一套确定性说法；
+     * 只有模型不可用/生成失败/输出明显复读乱码时才回确定性文案，并写明确切原因。
+     */
     fun modelFallback(text: String, failureReason: String) {
         scope.launch {
-            val parsed = LlamaEngine.parseIntentWithModel(context, text)
-            if (parsed == null) {
-                reply(failureReason)
-            } else {
-                routeMaster(parsed, text)
+            if (!TotalControlBrain.isQuestionLike(text)) {
+                val parsed = LlamaEngine.parseIntentWithModel(context, text)
+                if (parsed != null) {
+                    routeMaster(parsed, text)
+                    return@launch
+                }
+            }
+            reply("模型思考中…")
+            when (val result = LlamaEngine.answerQuestion(context, text)) {
+                is LlamaEngine.GenResult.Ok -> {
+                    CoordStore.appendLog(
+                        context,
+                        "模型问答原文（截断200字）：${result.text.take(200)}"
+                    )
+                    val answer = TotalControlBrain.sanitizeModelAnswer(result.text)
+                    if (answer != null) {
+                        reply(answer)
+                    } else {
+                        CoordStore.appendLog(context, "模型问答被合理性过滤拦截：原文复读/乱码/为空")
+                        reply(
+                            "模型回答未通过合理性检查（输出复读或乱码，已丢弃原文，日志可查）。" +
+                                "确定性回复：$failureReason"
+                        )
+                    }
+                }
+                is LlamaEngine.GenResult.Failed -> {
+                    reply("模型回答失败：${result.reason}。确定性回复：$failureReason")
+                }
             }
         }
     }
@@ -567,8 +621,18 @@ private fun MasterChatScreen() {
         if (text.isBlank()) return
         append(ChatMsg(fromUser = true, text = text))
         lastCommand = text
+        // v5.8.9 直接命令：说干什么就干什么，不确认、不绕弯。
+        if (DirectCommandParser.parse(text) != null || SearchSortParser.isSortCommand(text)) {
+            val service = AutomationService.instance
+            if (service == null) {
+                reply("自动化服务没运行，先开启无障碍「自动化屏幕控制」再说一次。")
+            } else {
+                reply(service.handleDirectCommand(text))
+            }
+            return
+        }
         val candidates = InstalledApps.candidates(context)
-        val intent = TotalControlBrain.parse(text, candidates)
+        val intent = TotalControlBrain.parse(text, candidates, SimpleTaskStore.load(context))
         CoordStore.appendLog(context, "总控指令：$text → ${intent.type.label}")
         if (intent.type == MasterIntentType.UNKNOWN) {
             modelFallback(
@@ -582,18 +646,91 @@ private fun MasterChatScreen() {
 
         Text("总控助手", color = MasterText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Text(
-            "统一管自动化和响应器：查状态、问缺什么、下指令、反馈问题",
+            "短命令就行：抖音GPT评论plus128；再来一条重复上次",
             color = MasterSubText, fontSize = 12.sp
         )
         Spacer(Modifier.height(8.dp))
+        // 简单模式卡片：上次任务预填，改一个框点一次。
+        var simplePlatform by remember {
+            mutableStateOf(SimpleTaskStore.load(context)?.platformLabel ?: "抖音")
+        }
+        var simpleKeyword by remember {
+            mutableStateOf(SimpleTaskStore.load(context)?.keyword ?: "GPT")
+        }
+        var simpleContent by remember {
+            mutableStateOf(SimpleTaskStore.load(context)?.content ?: "plus128")
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedTextField(
+                value = simplePlatform, onValueChange = { simplePlatform = it },
+                label = { Text("平台", color = MasterSubText, fontSize = 11.sp) },
+                modifier = Modifier.weight(1f), singleLine = true
+            )
+            OutlinedTextField(
+                value = simpleKeyword, onValueChange = { simpleKeyword = it },
+                label = { Text("关键词", color = MasterSubText, fontSize = 11.sp) },
+                modifier = Modifier.weight(1f), singleLine = true
+            )
+            OutlinedTextField(
+                value = simpleContent, onValueChange = { simpleContent = it },
+                label = { Text("评论内容", color = MasterSubText, fontSize = 11.sp) },
+                modifier = Modifier.weight(1.4f), singleLine = true
+            )
+            Button(
+                onClick = {
+                    handle(
+                        simplePlatform.trim() + simpleKeyword.trim() +
+                            "评论" + simpleContent.trim()
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = MasterAccent),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("一键评论", color = MasterBg, fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("检查状态", "为什么失败", "缺什么", "启动响应器", "反馈给Muse", "停止任务").forEach { chip ->
+            listOf("检查状态", "识别按钮", "缺什么", "为什么失败", "反馈给Muse", "停止任务").forEach { chip ->
                 Button(
                     onClick = { handle(chip) },
                     colors = ButtonDefaults.buttonColors(containerColor = MasterSurface),
                     shape = RoundedCornerShape(16.dp)
                 ) {
                     Text(chip, color = MasterText, fontSize = 12.sp)
+                }
+            }
+        }
+        reviewStatus?.takeIf { it.active }?.let { status ->
+            Spacer(Modifier.height(8.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MasterSurface),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text(status.describe(), color = MasterText, fontSize = 13.sp)
+                    Text(
+                        "直接在下面输入框说：点赞 / 收藏 / 分享 / 评论 / 分析 / 下一条 / 停止",
+                        color = MasterSubText, fontSize = 12.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("点赞", "收藏", "分享", "评论", "分析", "下一条", "停止").forEach { word ->
+                            Button(
+                                onClick = { handle(word) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MasterAccent
+                                ),
+                                shape = RoundedCornerShape(16.dp)
+                            ) {
+                                Text(word, color = MasterBg, fontSize = 12.sp)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -618,6 +755,14 @@ private fun MasterChatScreen() {
                             platform, m.recipient, m.content
                         )
                     },
+                    onConfirmPlan = { m ->
+                        reply(
+                            "好，只执行听懂的步骤：" + m.planSteps.mapIndexed { i, step ->
+                                "${i + 1}${step.describe()}"
+                            }.joinToString(" ")
+                        )
+                        requireService("多步计划")?.executeCommandPlan(m.planSteps)
+                    },
                     onCancel = {
                         reply("已取消：未执行任何发送。")
                         CoordStore.appendLog(context, "总控发送已取消：用户取消，未发送")
@@ -628,15 +773,11 @@ private fun MasterChatScreen() {
                         Toast.makeText(context, "反馈包已复制", Toast.LENGTH_SHORT).show()
                     },
                     onShareFeedback = { text ->
-                        val share = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, text)
-                        }
-                        runCatching {
-                            context.startActivity(Intent.createChooser(share, "反馈包：发给Muse"))
-                        }.onFailure {
-                            reply("分享失败：${it.message}；下一步：点复制反馈包，粘贴发给Muse")
-                        }
+                        val result = runCatching { FeedbackChannel.shareText(context, text) }
+                        result.onSuccess { reply(it.message) }
+                            .onFailure {
+                                reply("分享失败：${it.message}；下一步：点复制反馈包，粘贴发给Muse")
+                            }
                     }
                 )
             }
@@ -649,7 +790,7 @@ private fun MasterChatScreen() {
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
-                placeholder = { Text("说指令，例如 打开抖音发送测试内容", color = MasterSubText) },
+                placeholder = { Text("直接说：点赞/分享/评论plus128/分析/下一条", color = MasterSubText) },
                 modifier = Modifier.weight(1f)
             )
             Button(
@@ -693,6 +834,7 @@ private fun ChatBubble(
     onToggleRecapture: () -> Unit,
     onConfirmComment: (ChatMsg) -> Unit,
     onConfirmMessage: (ChatMsg, String) -> Unit,
+    onConfirmPlan: (ChatMsg) -> Unit,
     onCancel: () -> Unit,
     onCopyFeedback: (String) -> Unit,
     onShareFeedback: (String) -> Unit
@@ -731,7 +873,7 @@ private fun ChatBubble(
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Text(
-                                if (forceRecapture) "重新捕捉：开" else "重新捕捉：关",
+                                if (forceRecapture) "重新识别：开" else "重新识别：关",
                                 color = MasterText, fontSize = 12.sp
                             )
                         }
@@ -790,6 +932,25 @@ private fun ChatBubble(
                         }
                     }
                 }
+                ChatKind.CONFIRM_PLAN -> {
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                            onClick = { onConfirmPlan(msg) },
+                            colors = ButtonDefaults.buttonColors(containerColor = MasterAccent),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("只执行听懂的", color = MasterBg, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = onCancel,
+                            colors = ButtonDefaults.buttonColors(containerColor = MasterBg),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("取消", color = MasterText, fontSize = 12.sp)
+                        }
+                    }
+                }
                 ChatKind.FEEDBACK -> {
                     Spacer(Modifier.height(4.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -805,7 +966,7 @@ private fun ChatBubble(
                             colors = ButtonDefaults.buttonColors(containerColor = MasterBg),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Text("分享反馈包", color = MasterText, fontSize = 12.sp)
+                            Text("反馈给Muse", color = MasterText, fontSize = 12.sp)
                         }
                     }
                 }

@@ -18,7 +18,19 @@ data class EmbeddedNodeSnapshot(
     val parentLeft: Int = 0,
     val parentTop: Int = 0,
     val parentRight: Int = 0,
-    val parentBottom: Int = 0
+    val parentBottom: Int = 0,
+    val viewIdResourceName: String = "",
+    val packageName: String = "",
+    val isSelected: Boolean = false,
+    val isCheckable: Boolean = false,
+    val isChecked: Boolean = false,
+    val isEnabled: Boolean = true,
+    val isVisibleToUser: Boolean = true,
+    val childText: String = "",
+    val childContentDescription: String = "",
+    val parentText: String = "",
+    val parentContentDescription: String = "",
+    val parentViewIdResourceName: String = ""
 ) {
     val hasBounds: Boolean get() = right > left && bottom > top
     val tapLeft: Int get() = if (!isClickable && parentClickable && parentRight > parentLeft) parentLeft else left
@@ -43,6 +55,7 @@ object EmbeddedPointMatcher {
     const val STEP_COMMENT_ENTRY = "COMMENT_ENTRY"
     const val STEP_INPUT = "INPUT"
     const val STEP_SEND = "SEND"
+    const val STEP_SEARCH_ENTRY = "SEARCH_ENTRY"
 
     fun normalize(text: String): String {
         val sb = StringBuilder()
@@ -68,6 +81,7 @@ object EmbeddedPointMatcher {
             STEP_COMMENT_ENTRY -> matchCommentEntry(candidates)
             STEP_INPUT -> matchInput(candidates)
             STEP_SEND -> matchSend(candidates)
+            STEP_SEARCH_ENTRY -> matchSearchEntry(candidates)
             else -> null
         }
     }
@@ -121,6 +135,41 @@ object EmbeddedPointMatcher {
             if (textNorm == normalize(keyword) || descNorm == normalize(keyword)) score += 6
             if (node.isClickable || node.parentClickable) score += 5
             val evidence = node.text.ifBlank { node.contentDescription }.trim().take(60)
+            if (best == null || score > best.score) best = EmbeddedPointMatch(node, evidence, score)
+        }
+        return best
+    }
+
+    /**
+     * 平台内搜索入口：文字/描述/提示含 搜索/Search/搜一搜/查找 的节点。
+     * 精确等于搜索词的最优先，可点击加分，页面上方加分；
+     * 长句里顺带出现“搜索”的不算入口（避免点到正文）。
+     */
+    private fun matchSearchEntry(nodes: List<EmbeddedNodeSnapshot>): EmbeddedPointMatch? {
+        val keywords = listOf("搜一搜", "搜索", "查找", "search", "find")
+        var best: EmbeddedPointMatch? = null
+        for (node in nodes) {
+            val fields = listOf(node.text, node.contentDescription, node.hintText)
+            var score = 0
+            var evidence = ""
+            for (field in fields) {
+                val trimmed = field.trim()
+                if (trimmed.isBlank()) continue
+                val norm = normalize(trimmed)
+                val keyword = containsAny(norm, keywords) ?: continue
+                var fieldScore = 10
+                if (norm == normalize(keyword)) fieldScore += 8
+                else if (trimmed.length <= 12) fieldScore += 3
+                else continue
+                if (fieldScore > score) {
+                    score = fieldScore
+                    evidence = trimmed.take(60)
+                }
+            }
+            if (score == 0) continue
+            if (node.isClickable || node.parentClickable) score += 5
+            if (node.isEditable) score += 2
+            if (node.top in 0..600) score += 2
             if (best == null || score > best.score) best = EmbeddedPointMatch(node, evidence, score)
         }
         return best

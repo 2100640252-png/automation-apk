@@ -44,6 +44,11 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
         </intent>
+        <!-- 反馈给Muse：查询可接收文本分享的应用，优先 Muse 分享目标。 -->
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="text/plain" />
+        </intent>
     </queries>
 
     <application
@@ -75,7 +80,7 @@
             </intent-filter>
         </activity>
 
-        <!-- 总控助手：一个聊天面板统一接管、监听、控制自动化与响应器。 -->
+        <!-- 总控助手：一个聊天面板，自动化单服务识别按钮。 -->
         <activity
             android:name=".MasterControlActivity"
             android:exported="true"
@@ -110,12 +115,12 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service_config" />
         </service>
-        <!-- 内置响应器捕捉服务：与自动化同包同签名，随软件一起安装，不再需要单独装响应器 APK。
-             只扫描找点位并回传，canPerformGestures=false，永远不点击。 -->
+        <!-- 旧版兼容捕捉服务（休眠）：v5.7.8 正常评论/搜索只用 AutomationService 单服务识别，
+             本服务不参与用户流程、无需开启，仅保留迁移兼容。 -->
         <service
             android:name=".EmbeddedCaptureService"
             android:exported="false"
-            android:label="响应器捕捉服务（内置）"
+            android:label="旧版兼容捕捉服务（无需开启）"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
@@ -156,7 +161,7 @@
                 <action android:name="com.automation.work.ASSISTANT_COMMAND" />
             </intent-filter>
         </receiver>
-        <!-- 响应器点位回传入口：签名权限保护，只有同签名响应器能回传点位。 -->
+        <!-- 旧响应器回传入口（休眠兼容）：正常流程不使用。 -->
         <receiver
             android:name=".ResponderPointReceiver"
             android:exported="true"

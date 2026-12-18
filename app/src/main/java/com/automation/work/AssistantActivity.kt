@@ -335,6 +335,37 @@ private fun AssistantScreen() {
                                 requireService("百度搜索")?.assistantBaiduSearch(parsed.query.orEmpty())
                             }
                         }
+                        AssistantIntentType.RECOGNIZE_BUTTONS -> {
+                            requireService("识别按钮")?.recognizeButtonsReport()
+                        }
+                        AssistantIntentType.PLATFORM_SEARCH -> {
+                            if (!parsed.executable) {
+                                showResult(parsed.failureReason)
+                                CoordStore.appendLog(context, "助手执行停止：${parsed.failureReason}")
+                            } else {
+                                requireService("平台搜索")?.assistantPlatformSearch(
+                                    parsed.platformLabel.orEmpty(),
+                                    parsed.packageName,
+                                    parsed.appName ?: parsed.platformLabel.orEmpty(),
+                                    parsed.query.orEmpty(),
+                                    parsed.openFirstResult,
+                                    parsed.commentAfterSearch.orEmpty()
+                                )
+                            }
+                        }
+                        AssistantIntentType.PLAN -> {
+                            if (!parsed.executable) {
+                                showResult(parsed.failureReason)
+                                CoordStore.appendLog(context, "助手执行停止：${parsed.failureReason}")
+                            } else {
+                                showResult(
+                                    "计划：" + parsed.planSteps.mapIndexed { i, step ->
+                                        "${i + 1}${step.describe()}"
+                                    }.joinToString(" ")
+                                )
+                                requireService("多步计划")?.executeCommandPlan(parsed.planSteps)
+                            }
+                        }
                         else -> {
                             showResult(parsed.failureReason.ifBlank { "指令未识别" })
                             CoordStore.appendLog(context, "助手执行停止：${parsed.failureReason}")
@@ -358,7 +389,7 @@ private fun AssistantScreen() {
                     Text("消息不会直接发送：核对下方确认卡后点确认发送。", color = AssistantSubText, fontSize = 12.sp)
                 }
                 if (parsed.type == AssistantIntentType.COMMENT) {
-                    Text("评论不会直接发送：核对下方确认卡后点确认发送，响应器捕捉点位，自动化执行。", color = AssistantSubText, fontSize = 12.sp)
+                    Text("评论不会直接发送：核对下方确认卡后点确认发送，单服务语义识别按钮后执行。", color = AssistantSubText, fontSize = 12.sp)
                 }
             }
         }
@@ -376,10 +407,11 @@ private fun AssistantScreen() {
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text("发送确认", color = AssistantText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    Text("平台：${effectivePlatform ?: "未选择，请选QQ或微信"}", color = AssistantSubText, fontSize = 13.sp)
+                    Text("平台：${effectivePlatform ?: "未选择，请选QQ、微信或Telegram"}", color = AssistantSubText, fontSize = 13.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         AssistantAction("用QQ") { confirmPlatform = "QQ" }
                         AssistantAction("用微信") { confirmPlatform = "微信/视频号" }
+                        AssistantAction("用Telegram") { confirmPlatform = "Telegram" }
                     }
                     Text("发送人（按输入原文）：${parsed.recipient}", color = AssistantSubText, fontSize = 13.sp)
                     Text("消息内容（按输入原文）：${parsed.message}", color = AssistantSubText, fontSize = 13.sp)
@@ -389,7 +421,7 @@ private fun AssistantScreen() {
                         AssistantAction("确认发送") {
                             val platform = effectivePlatform
                             if (platform.isNullOrBlank()) {
-                                showResult("发送停止：未选择平台；下一步：先点用QQ或用微信，再点确认发送")
+                                showResult("发送停止：未选择平台；下一步：先点用QQ、用微信或用Telegram，再点确认发送")
                                 CoordStore.appendLog(context, "助手消息停止：未选择平台")
                             } else {
                                 requireService("发送消息")?.assistantSendMessage(
@@ -425,13 +457,13 @@ private fun AssistantScreen() {
                     }
                     Text("评论内容（按输入原文）：${parsed.message}", color = AssistantSubText, fontSize = 13.sp)
                     Text(
-                        "响应器：已内置（随软件一起安装；下一步：到无障碍设置开启 响应器捕捉服务（内置））",
+                        "识别方式：自动化单服务语义识别，无需响应器、无需标点；只开自动化屏幕控制。",
                         color = AssistantSubText, fontSize = 12.sp
                     )
-                    Text("一次只发一条评论。点确认发送后，响应器捕捉点位，自动化执行并记住。", color = AssistantSubText, fontSize = 12.sp)
+                    Text("一次只发一条评论。点确认发送后，单服务识别评论/输入/发送按钮并验证。", color = AssistantSubText, fontSize = 12.sp)
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AssistantAction(if (forceRecapture) "重新捕捉：开" else "重新捕捉：关") {
+                        AssistantAction(if (forceRecapture) "重新识别：开" else "重新识别：关") {
                             forceRecapture = !forceRecapture
                         }
                         AssistantAction("确认发送") {
@@ -462,10 +494,11 @@ private fun AssistantScreen() {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text("外部指令待确认消息", color = AssistantText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     Text("来源：${pending.source}", color = AssistantSubText, fontSize = 12.sp)
-                    Text("平台：${pending.platformLabel.ifBlank { "未选择，请选QQ或微信" }}", color = AssistantSubText, fontSize = 13.sp)
+                    Text("平台：${pending.platformLabel.ifBlank { "未选择，请选QQ、微信或Telegram" }}", color = AssistantSubText, fontSize = 13.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         AssistantAction("用QQ") { confirmPlatform = "QQ" }
                         AssistantAction("用微信") { confirmPlatform = "微信/视频号" }
+                        AssistantAction("用Telegram") { confirmPlatform = "Telegram" }
                     }
                     Text("发送人（按原文）：${pending.recipient}", color = AssistantSubText, fontSize = 13.sp)
                     Text("消息内容（按原文）：${pending.message}", color = AssistantSubText, fontSize = 13.sp)
@@ -474,7 +507,7 @@ private fun AssistantScreen() {
                         AssistantAction("确认发送") {
                             val platform = confirmPlatform ?: pending.platformLabel.takeIf { it.isNotBlank() }
                             if (platform.isNullOrBlank()) {
-                                showResult("发送停止：未选择平台；下一步：先点用QQ或用微信，再点确认发送")
+                                showResult("发送停止：未选择平台；下一步：先点用QQ、用微信或用Telegram，再点确认发送")
                             } else {
                                 val service = requireService("发送消息")
                                 if (service != null) {

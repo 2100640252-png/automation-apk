@@ -14,9 +14,12 @@ package com.automation.work
 enum class AssistantIntentType(val label: String) {
     OPEN_APP("打开软件"),
     BAIDU_SEARCH("百度搜索"),
+    PLATFORM_SEARCH("平台搜索"),
     MESSAGE("发送消息"),
     COMMENT("发送评论"),
     LIST_APPS("查看已安装软件"),
+    RECOGNIZE_BUTTONS("识别按钮"),
+    PLAN("多步计划"),
     UNKNOWN("未识别")
 }
 
@@ -35,6 +38,11 @@ data class ParsedIntent(
     val recipient: String? = null,
     val message: String? = null,
     val link: String? = null,
+    val openFirstResult: Boolean = false,
+    val commentAfterSearch: String? = null,
+    val planSteps: List<PlanStep> = emptyList(),
+    val simpleTask: SimpleTask? = null,
+    val planNotice: String = "",
     val confidence: Float = 0f,
     val failureReason: String = ""
 ) {
@@ -50,6 +58,9 @@ data class ParsedIntent(
         recipient?.let { parts.add("发送人=$it") }
         message?.let { parts.add(if (type == AssistantIntentType.COMMENT) "评论内容=$it" else "消息=$it") }
         link?.let { parts.add("链接=$it") }
+        if (openFirstResult) parts.add("后续动作=点击第一个搜索结果")
+        if (planSteps.isNotEmpty()) parts.add("计划=" + planSteps.mapIndexed { i, st -> "${i + 1}${st.describe()}" }.joinToString(" "))
+        commentAfterSearch?.let { parts.add("然后评论=$it") }
         parts.add("置信度=${(confidence * 100).toInt()}%")
         if (failureReason.isNotBlank()) parts.add("失败原因=$failureReason")
         return parts.joinToString("，")
@@ -115,7 +126,7 @@ object LocalIntentEngine {
             }
         }
         // 给X在微信发Y / 给X在QQ发Y：平台词也是发送人边界
-        for (platformWord in listOf("在微信", "在qq", "在QQ")) {
+        for (platformWord in listOf("在微信", "在qq", "在QQ", "在tg", "在TG", "在telegram")) {
             val idx = segment.indexOf(platformWord, ignoreCase = true)
             if (idx < 0) continue
             if (bestIndex < 0 || idx < bestIndex) {
@@ -127,7 +138,7 @@ object LocalIntentEngine {
         val recipient = segment.substring(0, bestIndex).trim().trim(',', '、', ':', ' ')
         var rest = segment.substring(bestIndex + bestDelimiter.length).trim()
         // 分隔词是给他/给她/在微信等时，消息前常再跟发消息/发送/发/说，剥掉一层
-        if (bestDelimiter in listOf("给他", "给她", "在微信", "在qq", "在QQ")) {
+        if (bestDelimiter.lowercase() in listOf("给他", "给她", "在微信", "在qq", "在tg", "在telegram")) {
             for (lead in listOf("发消息", "发信息", "发送", "说", "发")) {
                 if (rest.startsWith(lead)) {
                     rest = rest.removePrefix(lead).trim()
@@ -142,23 +153,15 @@ object LocalIntentEngine {
 
     private fun parseMessage(s: String): MessageSlots? {
         val wechatIndex = s.indexOf("微信")
-        val qqMatch = Regex("(?i)qq").find(s)
-        val platformLabel: String?
-        val platformEnd: Int
-        when {
-            wechatIndex >= 0 && (qqMatch == null || wechatIndex < qqMatch.range.first) -> {
-                platformLabel = "微信/视频号"
-                platformEnd = wechatIndex + 2
-            }
-            qqMatch != null -> {
-                platformLabel = "QQ"
-                platformEnd = qqMatch.range.last + 1
-            }
-            else -> {
-                platformLabel = null
-                platformEnd = -1
-            }
-        }
+        val qqMatch = Regex("(?i)(?<![a-z0-9])qq(?![a-z0-9])").find(s)
+        val tgMatch = Regex("(?i)(?<![a-z0-9])(tg|telegram)(?![a-z0-9])").find(s)
+        val hits = mutableListOf<Triple<Int, String, Int>>()
+        if (wechatIndex >= 0) hits += Triple(wechatIndex, "微信/视频号", wechatIndex + 2)
+        qqMatch?.let { hits += Triple(it.range.first, "QQ", it.range.last + 1) }
+        tgMatch?.let { hits += Triple(it.range.first, "Telegram", it.range.last + 1) }
+        val first = hits.minByOrNull { it.first }
+        val platformLabel: String? = first?.second
+        val platformEnd: Int = first?.third ?: -1
 
         if (platformLabel != null) {
             var rest = s.substring(platformEnd).trim()
@@ -214,8 +217,11 @@ object LocalIntentEngine {
     private data class CommentSlots(val platformLabel: String, val content: String, val link: String?)
 
     private val commentPlatformWords = listOf(
-        "抖音" to "抖音", "快手" to "快手", "小红书" to "小红书",
-        "B站" to "B站", "b站" to "B站", "哔哩哔哩" to "B站", "bilibili" to "B站"
+        "国际版抖音" to "TikTok", "tiktok" to "TikTok",
+        "抖音" to "抖音", "快手" to "快手", "小红书" to "小红书", "红书" to "小红书",
+        "B站" to "B站", "b站" to "B站", "哔哩哔哩" to "B站", "bilibili" to "B站",
+        "youtube" to "YouTube", "油管" to "YouTube",
+        "推特" to "X/推特", "twitter" to "X/推特"
     )
 
     private fun platformFromLink(link: String): String? {
@@ -225,6 +231,9 @@ object LocalIntentEngine {
             lower.contains("kuaishou") || lower.contains("gifshow") -> "快手"
             lower.contains("xiaohongshu") || lower.contains("xhslink") -> "小红书"
             lower.contains("bilibili") || lower.contains("b23.tv") -> "B站"
+            lower.contains("tiktok") -> "TikTok"
+            lower.contains("youtube") || lower.contains("youtu.be") -> "YouTube"
+            lower.contains("twitter") || lower.contains("x.com") -> "X/推特"
             else -> null
         }
     }
@@ -291,7 +300,56 @@ object LocalIntentEngine {
         return CommentSlots(platformLabel, content, link)
     }
 
-    fun parse(rawInput: String, candidates: List<AppCandidate> = emptyList()): ParsedIntent {
+    private data class SearchPlatform(val label: String, val packageName: String, val appName: String)
+
+    /**
+     * 在搜索动词之前的文字里找平台/软件名：内置平台（标签+别名，如 tg=Telegram）
+     * 与已安装软件名都认。取离搜索动词最近的命中（结束位置最大），同位置取最长，
+     * 避免「打开抖音，用百度搜索」这类句子被前面的平台抢走（该句动词本身是百度搜）。
+     */
+    private fun detectSearchPlatform(prefix: String, candidates: List<AppCandidate>): SearchPlatform? {
+        if (prefix.isBlank()) return null
+        var best: SearchPlatform? = null
+        var bestEnd = -1
+        var bestLen = -1
+        fun consider(name: String, label: String, packageName: String, appName: String) {
+            if (name.isBlank() || packageName.isBlank()) return
+            val idx = findNameIndex(prefix, name)
+            if (idx < 0) return
+            val end = idx + name.length
+            if (end > bestEnd || (end == bestEnd && name.length > bestLen)) {
+                bestEnd = end
+                bestLen = name.length
+                best = SearchPlatform(label, packageName, appName)
+            }
+        }
+        for (info in PlatformRegistry.platforms) {
+            consider(info.label, info.label, info.packageName, info.label)
+            for (alias in info.aliases) {
+                consider(alias, info.label, info.packageName, info.label)
+            }
+        }
+        for (candidate in candidates) {
+            if (candidate.label.length < 2) continue
+            val label = PlatformRegistry.labelForPackage(candidate.packageName) ?: candidate.label
+            consider(candidate.label, label, candidate.packageName, candidate.label)
+        }
+        return best
+    }
+
+    /** 短英文别名（tg/qq/x）按词边界找，避免匹配到英文单词内部；其余按子串找。 */
+    private fun findNameIndex(text: String, name: String): Int {
+        val isShortAscii = name.length <= 3 && name.all { it.isLetterOrDigit() && it.code < 128 }
+        if (!isShortAscii) return text.indexOf(name, ignoreCase = true)
+        val match = Regex("(?i)(?<![a-z0-9])${Regex.escape(name)}(?![a-z0-9])").find(text)
+        return match?.range?.first ?: -1
+    }
+
+    fun parse(
+        rawInput: String,
+        candidates: List<AppCandidate> = emptyList(),
+        lastSimpleTask: SimpleTask? = null
+    ): ParsedIntent {
         val raw = rawInput.trim()
         if (raw.isBlank()) {
             return ParsedIntent(
@@ -304,12 +362,66 @@ object LocalIntentEngine {
         val s = normalizeInput(raw)
         val compact = s.replace(" ", "")
 
+        // 0.0) 简单模式（默认）：「抖音GPT评论plus128」一句走默认链路，
+        // 「再来一条/继续/换快手」复用上次任务。不用背长命令。
+        SimpleModeParser.parse(s, lastSimpleTask)?.let { task ->
+            return ParsedIntent(
+                type = AssistantIntentType.PLAN,
+                raw = rawInput,
+                platformLabel = task.platformLabel,
+                packageName = PlatformRegistry.packageFor(task.platformLabel),
+                query = task.keyword.ifBlank { null },
+                message = task.content,
+                planSteps = task.toPlanSteps(),
+                simpleTask = task,
+                confidence = 0.97f
+            )
+        }
+
+        // 0) 多步长命令规划（v5.8.3）：拆句、平台上下文携带；
+        // 有未知子句时明确报出原句，绝不塞进搜索词。
+        val plan = CommandPlanner.parse(s, candidates)
+        if (plan.isMultiStep || plan.hasUnknown || plan.hasConflict) {
+            val firstPlatform = plan.steps.firstOrNull { it.platformLabel.isNotBlank() }
+            return ParsedIntent(
+                type = AssistantIntentType.PLAN,
+                raw = rawInput,
+                platformLabel = firstPlatform?.platformLabel,
+                packageName = firstPlatform?.packageName,
+                planSteps = plan.steps,
+                planNotice = plan.notice,
+                confidence = if (plan.hasUnknown || plan.hasConflict) 0.4f else 0.95f,
+                failureReason = if (plan.hasConflict) {
+                    plan.conflictQuestion
+                } else if (plan.hasUnknown) {
+                    "有一句我没听懂：「${plan.unknownClause}」，先不执行。" +
+                        "我听懂的是：" + plan.describePlan().ifBlank { "还没有听懂的步骤" } +
+                        "。下一步：把没听懂那句换个说法，例如 打开快手、搜索GPT、" +
+                        "点击第一个结果、评论测试内容、返回、等3秒；" +
+                        "也可以只执行听懂的步骤，或取消。我不会猜，也不会把没听懂的话塞进搜索词。"
+                } else {
+                    ""
+                }
+            )
+        }
+
         // 1) 查看已安装软件
         if (listAppTriggers.any { compact.contains(it) }) {
             return ParsedIntent(
                 type = AssistantIntentType.LIST_APPS,
                 raw = rawInput,
                 confidence = 0.95f
+            )
+        }
+
+        // 1.2) 识别按钮：只报告当前页面按钮证据，不点击。
+        if (listOf("识别按钮", "识别控件", "看看按钮", "按钮识别", "识别评论按钮")
+                .any { compact.contains(it) }
+        ) {
+            return ParsedIntent(
+                type = AssistantIntentType.RECOGNIZE_BUTTONS,
+                raw = rawInput,
+                confidence = 0.98f
             )
         }
 
@@ -349,7 +461,7 @@ object LocalIntentEngine {
                     recipient = slots.recipient,
                     message = slots.message,
                     confidence = 0.6f,
-                    failureReason = "缺少平台：请在确认卡选择QQ或微信"
+                    failureReason = "缺少平台：请在确认卡选择QQ、微信或Telegram"
                 )
             } else {
                 ParsedIntent(
@@ -364,56 +476,140 @@ object LocalIntentEngine {
             }
         }
         // 形似消息但缺槽位时给出明确原因（有平台+给，但切不出发送人/消息）
-        if ((s.contains("微信") || s.contains("qq", ignoreCase = true)) && s.contains("给")) {
+        val msgPlatform = when {
+            s.contains("微信") -> "微信/视频号"
+            Regex("(?i)(?<![a-z0-9])(tg|telegram)(?![a-z0-9])").containsMatchIn(s) -> "Telegram"
+            s.contains("qq", ignoreCase = true) -> "QQ"
+            else -> null
+        }
+        if (msgPlatform != null && s.contains("给")) {
             return ParsedIntent(
                 type = AssistantIntentType.MESSAGE,
                 raw = rawInput,
-                platformLabel = if (s.contains("微信")) "微信/视频号" else "QQ",
-                packageName = PlatformRegistry.packageFor(if (s.contains("微信")) "微信/视频号" else "QQ"),
+                platformLabel = msgPlatform,
+                packageName = PlatformRegistry.packageFor(msgPlatform),
                 confidence = 0.4f,
                 failureReason = "缺少发送人或消息内容：请写清给谁发、发什么，例如 微信给John说Hello"
             )
         }
 
-        // 3) 百度搜索 / 搜索（含 打开百度，然后搜索X / 打开百度查一下X）
-        val searchVerbs = listOf("搜索", "搜一下", "查一下", "百度搜", "百度查")
+        // 3) 搜索：先识别平台，再识别该平台的搜索（v5.7.7 修复）。
+        // 说了抖音/快手/tg/微信/QQ 等平台就进该平台内搜索，绝不跳百度；
+        // 只有明说百度、或完全没说平台时，才走百度搜索。
+        val searchVerbs = listOf("百度搜索", "百度搜", "百度查", "搜索", "搜一下", "查找", "查一下", "搜")
         var bestVerbIndex = -1
         var bestVerb = ""
         for (verb in searchVerbs) {
-            val idx = s.lastIndexOf(verb)
+            val idx = s.indexOf(verb, ignoreCase = true)
             if (idx < 0) continue
-            if (idx > bestVerbIndex || (idx == bestVerbIndex && verb.length > bestVerb.length)) {
+            if (bestVerbIndex < 0 || idx < bestVerbIndex ||
+                (idx == bestVerbIndex && verb.length > bestVerb.length)
+            ) {
                 bestVerbIndex = idx
                 bestVerb = verb
             }
         }
         if (bestVerbIndex >= 0) {
-            val query = s.substring(bestVerbIndex + bestVerb.length)
-                .trim().trim(':', ',', '。', ' ')
-            if (query.isBlank()) {
+            val prefix = s.substring(0, bestVerbIndex)
+            val explicitBaidu = bestVerb.startsWith("百度")
+            val platform = if (explicitBaidu) null else detectSearchPlatform(prefix, candidates)
+            var query = s.substring(bestVerbIndex + bestVerb.length)
+                .trim().trim(':', ',', '，', '。', ' ')
+            // v5.8.2 全链路：「搜索GPT，点击第一个搜索结果，然后评论「测试内容」」
+            // 评论尾句与点击尾句都是后续动作，不是搜索词。
+            var commentAfterSearch: String? = null
+            val commentClause = Regex(
+                "[,，、;；。\\s]*(然后|再)?(发评论|发送评论|评论)\\s*[「『\"']?(.+?)[」』\"']?[。!！]?$"
+            )
+            commentClause.find(query)?.let { match ->
+                val content = match.groupValues[3].trim()
+                if (content.isNotBlank() && !content.contains("搜索结果")) {
+                    commentAfterSearch = content
+                    query = query.removeRange(match.range)
+                        .trim().trim(':', ',', '，', '。', ' ')
+                }
+            }
+            // v5.8.2：「搜索GPT，点击第一个搜索结果」的尾句是后续动作，不是搜索词。
+            // v5.8.3 真机说法：「搜索GPT，第一条结果点击，然后打开第一条视频」
+            // 顺序反过来、且可叠两句，都要剥离，搜索词只剩 GPT。
+            val firstResultClauses = listOf(
+                Regex(
+                    "[,，、;；。\\s]*(然后|再)?(点击|点开|打开|点)(一下)?" +
+                        "(第一个|首个|第一条|首条|第一)(搜索)?(结果|视频|条目)?[。!！]?$"
+                ),
+                Regex(
+                    "[,，、;；。\\s]*(然后|再)?(第一个|首个|第一条|首条|第一)" +
+                        "(搜索)?(结果|视频|条目)?(点击|点开|打开|点)(一下)?[。!！]?$"
+                )
+            )
+            var openFirstResult = false
+            var stripped = true
+            while (stripped) {
+                stripped = false
+                for (clause in firstResultClauses) {
+                    if (clause.containsMatchIn(query)) {
+                        openFirstResult = true
+                        query = clause.replace(query, "")
+                            .trim().trim(':', ',', '，', '。', ' ')
+                        stripped = true
+                    }
+                }
+            }
+            // tg/微信/QQ 里「搜索联系人X」是该应用的联系人搜索，搜索词是 X。
+            val contactApps = setOf("Telegram", "微信/视频号", "QQ")
+            if (platform != null && platform.label in contactApps && query.startsWith("联系人")) {
+                query = query.removePrefix("联系人").trim().trim(':', ',', '，', '。', ' ')
+            }
+            if (platform == null || platform.label == "百度") {
+                if (query.isBlank()) {
+                    return ParsedIntent(
+                        type = AssistantIntentType.BAIDU_SEARCH,
+                        raw = rawInput,
+                        platformLabel = "百度",
+                        packageName = PlatformRegistry.packageFor("百度"),
+                        confidence = 0.4f,
+                        failureReason = "缺少搜索内容：例如 打开百度搜索天气"
+                    )
+                }
                 return ParsedIntent(
                     type = AssistantIntentType.BAIDU_SEARCH,
                     raw = rawInput,
                     platformLabel = "百度",
                     packageName = PlatformRegistry.packageFor("百度"),
+                    query = query,
+                    openFirstResult = openFirstResult,
+                    commentAfterSearch = commentAfterSearch,
+                    confidence = if (explicitBaidu || prefix.contains("百度")) 0.95f else 0.85f
+                )
+            }
+            if (query.isBlank()) {
+                return ParsedIntent(
+                    type = AssistantIntentType.PLATFORM_SEARCH,
+                    raw = rawInput,
+                    platformLabel = platform.label,
+                    packageName = platform.packageName,
+                    appName = platform.appName,
                     confidence = 0.4f,
-                    failureReason = "缺少搜索内容：例如 打开百度搜索天气"
+                    failureReason = "缺少搜索内容：例如 打开${platform.appName}搜索天气"
                 )
             }
             return ParsedIntent(
-                type = AssistantIntentType.BAIDU_SEARCH,
+                type = AssistantIntentType.PLATFORM_SEARCH,
                 raw = rawInput,
-                platformLabel = "百度",
-                packageName = PlatformRegistry.packageFor("百度"),
+                platformLabel = platform.label,
+                packageName = platform.packageName,
+                appName = platform.appName,
                 query = query,
-                confidence = if (s.contains("百度")) 0.95f else 0.85f
+                openFirstResult = openFirstResult,
+                commentAfterSearch = commentAfterSearch,
+                confidence = 0.95f
             )
         }
 
         // 4) 打开软件
         val openMatch = Regex("^\\s*(打开|开启|启动)\\s*(.+)$").find(s)
         if (openMatch != null) {
-            val name = openMatch.groupValues[2].trim().trim(':', ',', '。', ' ')
+            val name = openMatch.groupValues[2].trim().trim(':', ',', '，', '。', ' ')
             if (name.isBlank()) {
                 return ParsedIntent(
                     type = AssistantIntentType.OPEN_APP,
@@ -527,6 +723,45 @@ object LocalIntentEngine {
         }
         check("打开抖音发送你好 https://v.douyin.com/abc/", AssistantIntentType.COMMENT) {
             it.platformLabel == "抖音" && it.message == "你好" && it.link == "https://v.douyin.com/abc/"
+        }
+        // v5.7.7 平台搜索：说了平台就进该平台搜索，绝不跳百度（反馈包四例 + 抖音）。
+        check("打开tg，在tg里搜索soso", AssistantIntentType.PLATFORM_SEARCH) {
+            it.platformLabel == "Telegram" && it.packageName == "org.telegram.messenger" && it.query == "soso"
+        }
+        check("打开快手，用快手搜索仙逆", AssistantIntentType.PLATFORM_SEARCH) {
+            it.platformLabel == "快手" && it.packageName == "com.smile.gifmaker" && it.query == "仙逆"
+        }
+        check("打开tg，搜索联系人soso", AssistantIntentType.PLATFORM_SEARCH) {
+            it.platformLabel == "Telegram" && it.query == "soso"
+        }
+        check("打开微信，搜索联系人A", AssistantIntentType.PLATFORM_SEARCH) {
+            it.platformLabel == "微信/视频号" && it.packageName == "com.tencent.mm" && it.query == "A"
+        }
+        check("打开抖音搜索仙逆", AssistantIntentType.PLATFORM_SEARCH) {
+            it.platformLabel == "抖音" && it.packageName == "com.ss.android.ugc.aweme" && it.query == "仙逆"
+        }
+        check("识别按钮", AssistantIntentType.RECOGNIZE_BUTTONS)
+        check("打开QQ搜索联系人张三", AssistantIntentType.PLATFORM_SEARCH) {
+            it.platformLabel == "QQ" && it.query == "张三"
+        }
+        check("打开抖音搜索GPT，点击第一个搜索结果", AssistantIntentType.PLATFORM_SEARCH) {
+            it.platformLabel == "抖音" && it.query == "GPT" && it.openFirstResult
+        }
+        check("打开抖音搜索GPT点第一个", AssistantIntentType.PLATFORM_SEARCH) {
+            it.query == "GPT" && it.openFirstResult
+        }
+        check("打开抖音搜索GPT，点击第一个搜索结果，然后评论「测试内容」", AssistantIntentType.PLATFORM_SEARCH) {
+            it.query == "GPT" && it.openFirstResult && it.commentAfterSearch == "测试内容"
+        }
+        check("打开快手搜索仙逆，点击第一个搜索结果，然后评论你好", AssistantIntentType.PLATFORM_SEARCH) {
+            it.platformLabel == "快手" && it.query == "仙逆" && it.commentAfterSearch == "你好"
+        }
+        // v5.8.3 真机原句：第一条结果点击 / 然后打开第一条视频。
+        check("打开快手，搜索GPT，第一条结果点击，然后打开第一条视频", AssistantIntentType.PLATFORM_SEARCH) {
+            it.platformLabel == "快手" && it.query == "GPT" && it.openFirstResult
+        }
+        check("打开快手搜索GPT，首条视频打开，然后评论「测试内容」", AssistantIntentType.PLATFORM_SEARCH) {
+            it.query == "GPT" && it.openFirstResult && it.commentAfterSearch == "测试内容"
         }
         return lines
     }

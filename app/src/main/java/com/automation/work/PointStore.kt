@@ -64,10 +64,31 @@ data class ScriptFolder(
 object CoordStore {
     private const val PREFS = "coord_store_v5"
     private const val KEY_LOG = "log"
+    private const val KEY_LAST_RECOGNITION_DIAGNOSTIC = "last_recognition_diagnostic"
     private const val MAX_LOG_CHARS = 20000
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /**
+     * 关键点位/文字/链接同步写入并回读校验。失败时写日志并返回 false，
+     * 调用方和悬浮状态不得把内存中的新值冒充已经持久保存。
+     */
+    fun commitStringVerified(context: Context, key: String, value: String, label: String): Boolean {
+        val committed = runCatching {
+            prefs(context).edit().putString(key, value).commit()
+        }.getOrDefault(false)
+        val readBack = runCatching { prefs(context).getString(key, null) }.getOrNull()
+        val ok = committed && readBack == value
+        if (!ok) {
+            appendLog(
+                context,
+                "记录保存失败：$label 同步写入${if (committed) "已提交但回读不一致" else "commit 返回 false"}" +
+                    "（期望长度=${value.length}，实际长度=${readBack?.length ?: -1}）；下一步：检查应用存储后重试，未按已记录计"
+            )
+        }
+        return ok
+    }
 
     // ---------- 窗口 + 平台分类 ----------
     fun canonicalPlatform(platformLabel: String): String =
@@ -254,14 +275,44 @@ object CoordStore {
         saveFolders(context, category, platformLabel, list)
     }
 
+    /**
+     * 枚举所有已保存脚本夹（不创建默认夹），供语义识别失败时跨夹找兜底点位。
+     * 分类/平台从 scope key 还原；未知平台保留 key，解析器会写明拒绝原因。
+     */
+    fun allSavedPointSets(context: Context): List<SavedPointSet> {
+        val all = prefs(context).all
+        val result = mutableListOf<SavedPointSet>()
+        for ((key, value) in all) {
+            if (!key.startsWith("folders_") || value !is String) continue
+            val scope = key.removePrefix("folders_")
+            val categoryName = scope.substringBefore('_')
+            val category = runCatching { CoordCategory.valueOf(categoryName) }.getOrNull() ?: continue
+            val platformKey = scope.substringAfter('_', "")
+            val platform = PlatformRegistry.platforms.firstOrNull {
+                it.packageName.replace('.', '_') == platformKey
+            }?.label ?: platformKey
+            val folders = parseFolders(value)
+            val selectedId = prefs(context).getLong("selected_folder_$scope", folders.firstOrNull()?.id ?: -1L)
+            for (folder in folders) {
+                result += SavedPointSet(
+                    folderName = folder.name,
+                    category = category,
+                    platform = platform,
+                    steps = loadFolderSteps(context, folder.id),
+                    selected = folder.id == selectedId
+                )
+            }
+        }
+        return result
+    }
+
     fun loadFolderSteps(context: Context, folderId: Long): MutableList<CoordStep> {
         val raw = prefs(context).getString("steps_folder_$folderId", "[]") ?: "[]"
         return parseSteps(raw)
     }
 
-    fun saveFolderSteps(context: Context, folderId: Long, steps: List<CoordStep>) {
-        prefs(context).edit().putString("steps_folder_$folderId", stepsToJson(steps)).apply()
-    }
+    fun saveFolderSteps(context: Context, folderId: Long, steps: List<CoordStep>): Boolean =
+        commitStringVerified(context, "steps_folder_$folderId", stepsToJson(steps), "脚本夹点位")
 
     fun copyStepToClipboard(context: Context, step: CoordStep) {
         prefs(context).edit().putString("clipboard_step", stepsToJson(listOf(step))).apply()
@@ -283,15 +334,13 @@ object CoordStore {
         return parseSteps(raw)
     }
 
-    fun saveScheduleSteps(context: Context, taskId: Long, steps: List<CoordStep>) {
-        prefs(context).edit().putString("steps_schedule_$taskId", stepsToJson(steps)).apply()
-    }
+    fun saveScheduleSteps(context: Context, taskId: Long, steps: List<CoordStep>): Boolean =
+        commitStringVerified(context, "steps_schedule_$taskId", stepsToJson(steps), "预定任务点位")
 
     fun addScheduleStep(context: Context, taskId: Long, step: CoordStep): List<CoordStep> {
         val steps = loadScheduleSteps(context, taskId)
         steps.add(step)
-        saveScheduleSteps(context, taskId, steps)
-        return steps
+        return if (saveScheduleSteps(context, taskId, steps)) steps else loadScheduleSteps(context, taskId)
     }
 
     fun nextScheduleDefaultName(context: Context, taskId: Long): String =
@@ -348,9 +397,7 @@ object CoordStore {
         category: CoordCategory,
         steps: List<CoordStep>,
         platformLabel: String = platform(context, category)
-    ) {
-        saveFolderSteps(context, selectedFolderId(context, category, platformLabel), steps)
-    }
+    ): Boolean = saveFolderSteps(context, selectedFolderId(context, category, platformLabel), steps)
 
     private fun stepsToJson(steps: List<CoordStep>): String {
         val arr = JSONArray()
@@ -381,8 +428,11 @@ object CoordStore {
     ): List<CoordStep> {
         val steps = loadSteps(context, category, platformLabel)
         steps.add(step)
-        saveSteps(context, category, steps, platformLabel)
-        return steps
+        return if (saveSteps(context, category, steps, platformLabel)) {
+            steps
+        } else {
+            loadSteps(context, category, platformLabel)
+        }
     }
 
     private fun parsePath(arr: JSONArray?): List<Pair<Float, Float>> {
@@ -431,9 +481,12 @@ object CoordStore {
         category: CoordCategory,
         value: String,
         platformLabel: String = platform(context, category)
-    ) {
-        prefs(context).edit().putString("text_${scopeKey(category, platformLabel)}", value).apply()
-    }
+    ): Boolean = commitStringVerified(
+        context,
+        "text_${scopeKey(category, platformLabel)}",
+        value,
+        "${scopeLabel(category, platformLabel)}文字"
+    )
 
     fun platform(context: Context, category: CoordCategory): String =
         prefs(context).getString("platform_${category.name}", "抖音") ?: "抖音"
@@ -474,7 +527,12 @@ object CoordStore {
     ) {
         val arr = JSONArray()
         links.forEach { arr.put(it) }
-        prefs(context).edit().putString("links_${scopeKey(category, platformLabel)}", arr.toString()).apply()
+        commitStringVerified(
+            context,
+            "links_${scopeKey(category, platformLabel)}",
+            arr.toString(),
+            "${scopeLabel(category, platformLabel)}链接"
+        )
     }
 
     fun currentLinkIndex(
@@ -524,6 +582,15 @@ object CoordStore {
 
     fun readLog(context: Context): String =
         (prefs(context).getString(KEY_LOG, "") ?: "").trim()
+
+    fun saveLastRecognitionDiagnostic(context: Context, diagnostic: String) {
+        prefs(context).edit()
+            .putString(KEY_LAST_RECOGNITION_DIAGNOSTIC, diagnostic.take(6000))
+            .commit()
+    }
+
+    fun lastRecognitionDiagnostic(context: Context): String =
+        prefs(context).getString(KEY_LAST_RECOGNITION_DIAGNOSTIC, "").orEmpty().trim()
 
     fun clearLog(context: Context) {
         prefs(context).edit().putString(KEY_LOG, "").apply()

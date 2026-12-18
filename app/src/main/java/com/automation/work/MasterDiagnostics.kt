@@ -7,10 +7,10 @@ import android.provider.Settings
 /**
  * 总控监控与诊断引擎。
  *
- * 逐项检查自动化、响应器、点位、定时任务、日志与模型包，
- * 每项给出 期望 / 实际 / 下一步，失败归因只用确切类别：
- * 未安装、无障碍未开、前台不对、点位缺失、输入未验证、发送未验证、
- * 响应器无响应、版本过旧、模型包未下载、模型校验失败、模型运行失败、生成超时。绝不泛泛报失败。
+ * 逐项检查自动化单服务识别、定时任务、日志与模型包，
+ * 每项给出 期望 / 实际 / 下一步。v5.7.8 起评论/搜索由
+ * AutomationService 自身语义识别，不要求响应器，也不要求标点；
+ * 保存点位只作兜底，缺失不算缺项、不阻断执行。
  */
 data class DiagSnapshot(
     val automationAccessibilityEnabled: Boolean,
@@ -20,6 +20,8 @@ data class DiagSnapshot(
     val responderAccessibilityEnabled: Boolean,
     val douyinCommentPoints: Int = 0,
     val kuaishouCommentPoints: Int = 0,
+    val douyinLearnedSummary: String = "",
+    val kuaishouLearnedSummary: String = "",
     val scheduledTaskCount: Int = 0,
     val nextScheduledText: String = "",
     val lastFailureLine: String = "",
@@ -65,23 +67,29 @@ object MasterDiagnostics {
             category = "无障碍未开"
         )
         checks += DiagCheck(
-            name = "响应器安装",
-            ok = true,
-            expected = "响应器已内置（随自动化一起安装）",
-            actual = "已内置（版本 ${s.responderVersion.ifBlank { "未知" }}，随自动化一起安装）",
-            nextStep = "无",
-            category = "正常"
-        )
-        checks += DiagCheck(
-            name = "响应器无障碍",
-            ok = s.responderAccessibilityEnabled,
-            expected = "响应器捕捉服务（内置）已开启",
-            actual = if (s.responderAccessibilityEnabled) "已开启" else "响应器无障碍未开启",
-            nextStep = "打开无障碍设置，开启 响应器捕捉服务（内置），或说 启动响应器",
+            name = "单服务识别",
+            ok = s.automationAccessibilityEnabled && s.automationServiceRunning,
+            expected = "自动化屏幕控制自身识别搜索/评论/点赞/收藏/分享/发送",
+            actual = if (s.automationAccessibilityEnabled && s.automationServiceRunning) {
+                "已启用，无需响应器、无需标点"
+            } else {
+                "等待自动化屏幕控制开启"
+            },
+            nextStep = "打开无障碍设置，只开启 自动化屏幕控制",
             category = "无障碍未开"
         )
-        checks += pointsCheck("抖音评论点位", s.douyinCommentPoints)
-        checks += pointsCheck("快手评论点位", s.kuaishouCommentPoints)
+        checks += pointsCheck("抖音评论识别", s.douyinCommentPoints, s.douyinLearnedSummary)
+        checks += pointsCheck("快手评论识别", s.kuaishouCommentPoints, s.kuaishouLearnedSummary)
+        checks += DiagCheck(
+            name = "平台验证状态",
+            ok = true,
+            expected = "抖音/快手已真机验证；TikTok/YouTube/X/推特/小红书/B站待真机验证",
+            actual = PlatformRegistry.commentPlatformLabels.joinToString("；") { label ->
+                "$label=${PlatformRegistry.verificationStatus(label)}"
+            } + "；Telegram发消息=待真机验证",
+            nextStep = "新平台首次逐个测：先打开第一条，成功后再依次评论；失败点反馈给Muse",
+            category = "正常"
+        )
         checks += DiagCheck(
             name = "定时任务",
             ok = true,
@@ -129,33 +137,33 @@ object MasterDiagnostics {
         checks += DiagCheck(
             name = "自动化版本",
             ok = s.automationVersion.isNotBlank(),
-            expected = "总控助手 v5.7.6",
+            // v5.9.1：不写死版本号，避免自检误报过旧、诱导装旧包。
+            expected = "当前安装版本（自检不写死版本号）",
             actual = s.automationVersion.ifBlank { "未知" },
-            nextStep = "覆盖安装最新版 automation-v5.7.6.apk",
-            category = "版本过旧"
+            nextStep = "无；不要用检查更新装旧包，覆盖安装 Muse 发的最新版",
+            category = if (s.automationVersion.isBlank()) "版本未知" else "正常"
         )
         return checks
     }
 
-    private fun pointsCheck(name: String, count: Int): DiagCheck = DiagCheck(
+    private fun pointsCheck(name: String, count: Int, learnedSummary: String = ""): DiagCheck = DiagCheck(
         name = name,
-        ok = count >= 3,
-        expected = "已记住评论点/输入点/发送点共3步",
-        actual = when {
-            count <= 0 -> "无点位（未捕捉过）"
-            count < 3 -> "点位不全（只有 $count 步）"
-            else -> "已记住 $count 步，可回放"
+        ok = true,
+        expected = "单服务语义识别优先，已记录流程和保存点位仅兜底",
+        actual = buildString {
+            append(learnedSummary.ifBlank { "未记录：评论流程 0/3（成功验证后会自动记录）" })
+            if (count > 0) append("；另有 $count 步保存点位兜底")
         },
-        nextStep = "先发一条评论让响应器捕捉并记住，或说 重新捕捉",
-        category = "点位缺失"
+        nextStep = "无；可在视频页说 识别按钮 先看识别结果",
+        category = "正常"
     )
 
     fun missing(s: DiagSnapshot): List<DiagCheck> = classify(s).filter { !it.ok }
 
-    /** 执行前检查：评论流程需要的硬性前提，缺一项就报缺项，不盲目执行。 */
+    /** 执行前检查：评论只依赖自动化屏幕控制单服务，响应器/点位不阻断。 */
     fun commentPrecheckMissing(s: DiagSnapshot): List<DiagCheck> =
         classify(s).filter {
-            !it.ok && it.name in setOf("自动化无障碍", "响应器安装", "响应器无障碍")
+            !it.ok && it.name in setOf("自动化无障碍", "单服务识别")
         }
 
     fun renderStatus(s: DiagSnapshot): String {
@@ -175,7 +183,7 @@ object MasterDiagnostics {
 
     fun renderMissing(s: DiagSnapshot): String {
         val miss = missing(s)
-        if (miss.isEmpty()) return "不缺什么：自动化、响应器、点位都齐了，可以直接下指令。"
+        if (miss.isEmpty()) return "不缺什么：自动化单服务识别已就绪，无需响应器、无需标点，可以直接下指令。"
         return buildString {
             appendLine("缺什么（共 ${miss.size} 项）：")
             miss.forEach { c ->
@@ -210,20 +218,37 @@ object MasterDiagnostics {
     ): String {
         val checks = classify(s)
         val logTail = CoordStore.readLog(context).lines().filter { it.isNotBlank() }.takeLast(30)
-        return buildString {
-            appendLine("反馈包：发给Muse")
-            appendLine("自动化版本：${s.automationVersion}")
-            appendLine("响应器版本：内置 ${s.responderVersion.ifBlank { "未知" }}")
-            appendLine("手机：${Build.MANUFACTURER} ${Build.MODEL}，Android ${Build.VERSION.RELEASE}")
-            appendLine("用户指令：${userCommand.ifBlank { "无" }}")
-            appendLine("检查结果：")
-            checks.forEach { c ->
-                appendLine("- ${c.name}：${if (c.ok) "正常" else "缺失（${c.category}）"}，期望=${c.expected}，实际=${c.actual}，下一步=${c.nextStep}")
-            }
-            appendLine("最近失败：${s.lastFailureLine.ifBlank { "无" }}")
-            appendLine("最近日志（30行）：")
-            logTail.forEach { appendLine(it) }
+        val queue = runCatching { CommentQueueStore.load(context) }.getOrNull()
+        val queueStatus = if (queue == null || queue.items.isEmpty()) {
+            "无队列条目"
+        } else {
+            queue.progressText() + "；" + queue.items.mapIndexed { index, item ->
+                "第${index + 1}条 ${item.platform}「${item.content.take(30)}」=${item.status.label}" +
+                    if (item.failureReason.isNotBlank()) "（${item.failureReason.take(160)}）" else ""
+            }.joinToString("；")
         }
+        val time = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.CHINA)
+            .format(java.util.Date())
+        val header = buildString {
+            appendLine("反馈包：发给Muse")
+            appendLine("生成时间：$time")
+            appendLine("自动化版本：${s.automationVersion}")
+            appendLine("识别方式：单服务语义识别（无需响应器、无需标点）")
+            appendLine("手机：${Build.MANUFACTURER} ${Build.MODEL}，Android ${Build.VERSION.RELEASE}")
+            append("用户指令：${userCommand.ifBlank { "无" }}")
+        }
+        val checksText = checks.joinToString("\n") { c ->
+            "- ${c.name}：${if (c.ok) "正常" else "缺失（${c.category}）"}，" +
+                "期望=${c.expected}，实际=${c.actual}，下一步=${c.nextStep}"
+        }
+        return FeedbackChannelLogic.boundedPackage(
+            header = header,
+            queueStatus = queueStatus,
+            lastFailure = s.lastFailureLine,
+            diagnostic = CoordStore.lastRecognitionDiagnostic(context),
+            checks = checksText,
+            logs = logTail
+        )
     }
 
     fun snapshot(context: Context): DiagSnapshot {
@@ -231,8 +256,8 @@ object MasterDiagnostics {
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ).orEmpty()
-        // v5.7.6 起响应器已内置：安装恒为真，版本即自动化版本；
-        // 只检查内置捕捉服务是否在无障碍已开启列表里。
+        // v5.7.8 起正常流程只用 AutomationService 单服务识别；
+        // responder 字段仅保留兼容，不参与诊断或阻断。
         val version = runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
         }.getOrDefault("")
@@ -251,11 +276,21 @@ object MasterDiagnostics {
             responderInstalled = true,
             responderVersion = version,
             responderAccessibilityEnabled = enabledServices.contains(EMBEDDED_CAPTURE_SERVICE),
+            douyinLearnedSummary = runCatching {
+                LearnedCommentStore.summary(context, "抖音")
+            }.getOrDefault(""),
+            kuaishouLearnedSummary = runCatching {
+                LearnedCommentStore.summary(context, "快手")
+            }.getOrDefault(""),
             douyinCommentPoints = runCatching {
-                CoordStore.loadSteps(context, CoordCategory.COMMENT, "抖音").size
+                SemanticControlMatcher.resolveSavedCommentSteps(
+                    CoordStore.allSavedPointSets(context), "抖音"
+                ).steps?.size ?: 0
             }.getOrDefault(0),
             kuaishouCommentPoints = runCatching {
-                CoordStore.loadSteps(context, CoordCategory.COMMENT, "快手").size
+                SemanticControlMatcher.resolveSavedCommentSteps(
+                    CoordStore.allSavedPointSets(context), "快手"
+                ).steps?.size ?: 0
             }.getOrDefault(0),
             scheduledTaskCount = tasks.size,
             nextScheduledText = nextTask?.let { ScheduleStore.formatTime(it.triggerAtMillis) }.orEmpty(),

@@ -191,6 +191,52 @@ class LocalIntentEngineTest {
     }
 
     @Test
+    fun platformSearch_neverFallsToBaidu() {
+        val tg = LocalIntentEngine.parse("打开tg，在tg里搜索soso")
+        assertEquals(AssistantIntentType.PLATFORM_SEARCH, tg.type)
+        assertEquals("Telegram", tg.platformLabel)
+        assertEquals("org.telegram.messenger", tg.packageName)
+        assertEquals("soso", tg.query)
+
+        val kuaishou = LocalIntentEngine.parse("打开快手，用快手搜索仙逆")
+        assertEquals(AssistantIntentType.PLATFORM_SEARCH, kuaishou.type)
+        assertEquals("快手", kuaishou.platformLabel)
+        assertEquals("仙逆", kuaishou.query)
+
+        val tgContact = LocalIntentEngine.parse("打开tg，搜索联系人soso")
+        assertEquals(AssistantIntentType.PLATFORM_SEARCH, tgContact.type)
+        assertEquals("soso", tgContact.query)
+
+        val wechatContact = LocalIntentEngine.parse("打开微信，搜索联系人A")
+        assertEquals(AssistantIntentType.PLATFORM_SEARCH, wechatContact.type)
+        assertEquals("微信/视频号", wechatContact.platformLabel)
+        assertEquals("A", wechatContact.query)
+
+        val douyin = LocalIntentEngine.parse("打开抖音搜索仙逆")
+        assertEquals(AssistantIntentType.PLATFORM_SEARCH, douyin.type)
+        assertEquals("抖音", douyin.platformLabel)
+        assertEquals("仙逆", douyin.query)
+
+        assertEquals(
+            AssistantIntentType.RECOGNIZE_BUTTONS,
+            LocalIntentEngine.parse("识别按钮").type
+        )
+
+        // 没说平台 / 明说百度，仍走百度。
+        assertEquals(AssistantIntentType.BAIDU_SEARCH, LocalIntentEngine.parse("搜索天气").type)
+        assertEquals(AssistantIntentType.BAIDU_SEARCH, LocalIntentEngine.parse("打开百度搜索天气").type)
+    }
+
+    @Test
+    fun modelAnswerSanityFilter() {
+        assertEquals("北京是中国的首都。", TotalControlBrain.sanitizeModelAnswer("北京是中国的首都。"))
+        assertNull(TotalControlBrain.sanitizeModelAnswer("   "))
+        assertNull(TotalControlBrain.sanitizeModelAnswer("好好好\n好好好\n好好好"))
+        assertTrue(TotalControlBrain.isQuestionLike("中国的首都是哪里？"))
+        assertTrue(!TotalControlBrain.isQuestionLike("打开抖音"))
+    }
+
+    @Test
     fun selfTest_allPass() {
         val lines = LocalIntentEngine.selfTest()
         assertTrue(lines.isNotEmpty())

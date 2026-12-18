@@ -40,6 +40,10 @@ object ContactMatcher {
 
     fun matches(candidate: String, target: String): Boolean = rank(candidate, target) != null
 
+    /** v5.8.5 收件人门：聊天页核对必须完全相等，soso2 不能冒充 soso。 */
+    fun exactMatches(candidate: String, target: String): Boolean =
+        normalize(candidate).isNotBlank() && normalize(candidate) == normalize(target)
+
     /** 返回最佳匹配的原始候选文字；同排名取较短者；无匹配返回 null。 */
     fun bestMatch(candidates: List<String>, target: String): String? {
         var best: String? = null
