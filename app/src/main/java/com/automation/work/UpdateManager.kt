@@ -171,7 +171,8 @@ object UpdateManager {
                 context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
             }.getOrDefault("")
             val currentDigest = sha256(File(context.applicationInfo.sourceDir))
-            if (UpdateDownloadLogic.compareVersions(tag, currentVersion) <= 0) {
+            val legacyCiTag = tag.matches(Regex("v2\\.0\\.\\d+"))
+            if (!legacyCiTag && UpdateDownloadLogic.compareVersions(tag, currentVersion) <= 0) {
                 UpdateInfo("更新：已是最新（当前 $currentVersion，最新发布 $tag）")
             } else if (digest.isNotBlank() && digest == currentDigest) {
                 UpdateInfo("更新：已是最新（$tag）")
