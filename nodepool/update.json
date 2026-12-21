@@ -1,18 +1,18 @@
 {
-  "versionCode": 15,
-  "versionName": "2.4",
-  "notes": "内置更新通道：手机内检查更新、镜像下载、校验后安装；保留刷新测速找20个、国家排除、反馈。",
-  "apkSize": 26402521,
-  "sha256": "36d91bacd5965c27246fdbb5fcfa06b403a00a6ccef872445416a3d79f9c29b6",
+  "versionCode": 17,
+  "versionName": "2.5.1",
+  "notes": "主界面常显当前版本+检查更新按钮（没新版也看得到点得到，查版结果和下载进度主界面就地显示，有新版是明显的下载并安装按钮）；含v2.5全部改动：精选配额限量（Reality≤80、六国代理120、家宽全收）、判机房列机房备选区标注实际速度可自选、没有>2.0住宅列最快备选实际速度不给空列表、WARP 8个endpoint/端口轮换、新增monosans/proxygenerator/mzyui六国候选源。",
+  "apkSize": 26415921,
+  "sha256": "a9b97db3c0ef2a3bbba3bdcc7608866c977c287d35259c0d35d71bd3fbca9590",
   "chunks": [
-    "nodepool/update/nodepool-2.4.apk.b64.000",
-    "nodepool/update/nodepool-2.4.apk.b64.001",
-    "nodepool/update/nodepool-2.4.apk.b64.002",
-    "nodepool/update/nodepool-2.4.apk.b64.003",
-    "nodepool/update/nodepool-2.4.apk.b64.004",
-    "nodepool/update/nodepool-2.4.apk.b64.005",
-    "nodepool/update/nodepool-2.4.apk.b64.006",
-    "nodepool/update/nodepool-2.4.apk.b64.007",
-    "nodepool/update/nodepool-2.4.apk.b64.008"
+    "nodepool/update/nodepool-2.5.1.apk.b64.000",
+    "nodepool/update/nodepool-2.5.1.apk.b64.001",
+    "nodepool/update/nodepool-2.5.1.apk.b64.002",
+    "nodepool/update/nodepool-2.5.1.apk.b64.003",
+    "nodepool/update/nodepool-2.5.1.apk.b64.004",
+    "nodepool/update/nodepool-2.5.1.apk.b64.005",
+    "nodepool/update/nodepool-2.5.1.apk.b64.006",
+    "nodepool/update/nodepool-2.5.1.apk.b64.007",
+    "nodepool/update/nodepool-2.5.1.apk.b64.008"
   ]
 }
