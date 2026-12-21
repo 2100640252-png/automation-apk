@@ -376,6 +376,7 @@ object SearchResultPicker {
         data class Card(val node: EmbeddedNodeSnapshot, val label: String, val type: ResultCardType = ResultCardType.UNKNOWN) : Pick()
         data class SuggestionOnly(val node: EmbeddedNodeSnapshot, val label: String) : Pick()
         object None : Pick()
+        data class DuplicatesOnly(val count: Int) : Pick()
     }
 
     private val excludedLabels = setOf(
@@ -406,7 +407,7 @@ object SearchResultPicker {
             node.hasBounds && !node.isPassword && node.isVisibleToUser && node.isEnabled &&
                 (node.isClickable || node.parentClickable) && !node.isEditable &&
                 label.length >= 2 && label !in excludedLabels &&
-                cy in 0.14f..0.88f && widthFrac >= 0.25f &&
+                cy in 0.14f..0.98f && widthFrac >= 0.25f &&
                 (heightFrac >= 0.12f || heightFrac >= 0.07f &&
                     (Regex("""\d{1,2}:\d{2}""").containsMatchIn(signals) ||
                         listOf("万", "播放", "点赞", "评论", "收藏", "粉丝", "小时前", "天前", "分钟前")
@@ -433,7 +434,7 @@ object SearchResultPicker {
             if (!node.hasBounds || node.isPassword || !node.isVisibleToUser ||
                 !node.isEnabled || !(node.isClickable || node.parentClickable) ||
                 node.isEditable || label.length < 2 || label in excludedLabels ||
-                cy !in 0.14f..0.88f || widthFrac < 0.25f || heightFrac < 0.07f
+                cy !in 0.14f..0.98f || widthFrac < 0.25f || heightFrac < 0.07f
             ) continue
             when (ResultCardClassifier.classify(node)) {
                 ResultCardType.VIDEO -> video++
@@ -451,9 +452,65 @@ object SearchResultPicker {
         screenWidth: Int,
         screenHeight: Int,
         resultIndex: Int = 1,
-        onlyType: ResultCardType? = null
+        onlyType: ResultCardType? = null,
+        excludeKeys: Set<String> = emptySet()
     ): Pick {
         if (screenWidth <= 0 || screenHeight <= 0) return Pick.None
+        // v5.9.4 快手真机：结果卡是 desc=「XX的作品」节点（可到屏幕
+        // 底部 97%），标题/时长/点赞数在同区域兄弟节点里。优先选这类
+        // 卡，聚合重叠文字判类型与话题，标题取最像标题的兄弟文字。
+        val workCards = nodes.filter { node ->
+            node.hasBounds && !node.isPassword && node.isVisibleToUser && node.isEnabled &&
+                (node.isClickable || node.parentClickable) && !node.isEditable &&
+                node.contentDescription.contains("的作品") &&
+                (node.tapTop + node.tapBottom) / 2f / screenHeight in 0.14f..0.98f &&
+                (node.tapRight - node.tapLeft).toFloat() / screenWidth >= 0.25f &&
+                (node.tapBottom - node.tapTop).toFloat() / screenHeight >= 0.07f
+        }
+        if (workCards.isNotEmpty()) {
+            fun overlapTexts(card: EmbeddedNodeSnapshot): List<String> = nodes.filter { other ->
+                other !== card && other.hasBounds && other.isVisibleToUser &&
+                    other.text.isNotBlank() &&
+                    other.tapLeft < card.tapRight && other.tapRight > card.tapLeft &&
+                    other.tapTop < card.tapBottom + screenHeight * 0.35f &&
+                    other.tapBottom > card.tapTop - screenHeight * 0.35f &&
+                    (other.tapLeft + other.tapRight) / 2 in card.tapLeft..card.tapRight
+            }.map { it.text.trim() }.distinct()
+            val enriched = workCards.map { card ->
+                val texts = overlapTexts(card)
+                val author = card.contentDescription.substringBefore("的作品").trim()
+                val title = texts.filter { t ->
+                    t.length >= 2 && t != author && t !in excludedLabels &&
+                        !Regex("""^\d{1,2}:\d{2}(:\d{2})?$""").matches(t) &&
+                        !Regex("""^\d+(\.\d+)?万?$""").matches(t) &&
+                        !Regex("""^\d{1,2}-\d{1,2}$""").matches(t) &&
+                        t != "继续提问"
+                }.maxByOrNull { it.length }
+                val label = title ?: author.ifBlank { card.contentDescription }
+                val node = card.copy(childText = texts.joinToString(" "))
+                Triple(node, label, texts.joinToString(" "))
+            }
+            var pool = enriched.filter { (node, label, signals) ->
+                !VideoDedupe.isDuplicate(VideoDedupe.keyFromCard(label, signals), excludeKeys)
+            }
+            if (pool.isEmpty() && enriched.isNotEmpty()) {
+                return Pick.DuplicatesOnly(enriched.size)
+            }
+            if (onlyType != null) {
+                val typed = pool.filter { ResultCardClassifier.classify(it.first) == onlyType }
+                if (typed.isNotEmpty()) pool = typed
+                else if (pool.any { ResultCardClassifier.classify(it.first) != ResultCardType.UNKNOWN }) {
+                    return Pick.None
+                }
+            }
+            val sorted = pool.sortedWith(
+                compareByDescending<Triple<EmbeddedNodeSnapshot, String, String>> {
+                    if (query.isNotBlank() && it.third.contains(query, ignoreCase = true)) 1 else 0
+                }.thenBy { it.first.tapTop }.thenBy { it.first.tapLeft }
+            )
+            val (node, label, _) = sorted[(resultIndex - 1).coerceIn(0, sorted.lastIndex)]
+            return Pick.Card(node, label, ResultCardClassifier.classify(node))
+        }
         val candidates = nodes
             .filter { node ->
                 node.hasBounds && !node.isPassword && node.isVisibleToUser && node.isEnabled &&
@@ -468,7 +525,7 @@ object SearchResultPicker {
                 val cy = (node.tapTop + node.tapBottom) / 2f / screenHeight
                 val widthFrac = (node.tapRight - node.tapLeft).toFloat() / screenWidth
                 label.length >= 2 && label !in excludedLabels &&
-                    cy in 0.14f..0.88f && widthFrac >= 0.25f
+                    cy in 0.14f..0.98f && widthFrac >= 0.25f
             }
         if (candidates.isEmpty()) return Pick.None
 
@@ -496,6 +553,17 @@ object SearchResultPicker {
         }.thenBy { it.first.tapTop }.thenBy { it.first.tapLeft }
 
         var cards = candidates.filter { (node, label) -> isCard(node, label) }
+            .filter { (node, label) ->
+                !VideoDedupe.isDuplicate(
+                    VideoDedupe.keyFromCard(label, node.childText + " " + node.childContentDescription),
+                    excludeKeys
+                )
+            }
+        if (cards.isEmpty() && excludeKeys.isNotEmpty() &&
+            candidates.any { (node, label) -> isCard(node, label) }
+        ) {
+            return Pick.DuplicatesOnly(candidates.count { (node, label) -> isCard(node, label) })
+        }
         if (onlyType != null) {
             val typed = cards.filter { (node, _) ->
                 ResultCardClassifier.classify(node) == onlyType

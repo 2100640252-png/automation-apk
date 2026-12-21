@@ -35,7 +35,13 @@ object ReviewSessionCommand {
         "现在没有正在依次检查的视频。先在总控说：抖音搜索GPT依次打开看五个，" +
             "打开第一条后，再说 点赞 / 分析 / 下一条。"
 
-    /** 悬浮窗只报状态：动作按钮已移到总控。 */
+    /**
+     * v5.9.4：回总控确认会让目标应用搜索页被回收，确认必须留在目标应用里。
+     * 检查等待时悬浮窗只有一个大按钮「评论这条」+ 小「停止」+ 状态行；
+     * 点赞/收藏/分析/分享/跳过不在悬浮窗，仍可在总控说（可选）。
+     * 非检查状态悬浮窗保留「反馈给Muse」+「停止」。
+     */
+    val FLOATING_REVIEW_BUTTONS = listOf("评论这条", "停止")
     val FLOATING_STATUS_ONLY_BUTTONS = listOf("反馈给Muse", "停止")
 
     fun awaitingPrompt(
@@ -44,13 +50,13 @@ object ReviewSessionCommand {
     ): String =
         "第$index/共${max}条已打开：「${title.take(50)}」" +
             (if (evidence.isNotBlank()) "，$evidence" else "，话题「$topic」匹配") +
-            "。回总控说「评论${content}」我就打开评论区评论，" +
-            "或说下一条 / 点赞 / 分析 / 停止。检查没结束，我在这里等你下令。"
+            "。不用回总控，点悬浮窗大按钮「评论这条」我就评论「${content}」，" +
+            "评论完自动打开下一条等你确认。检查没结束，我在这里等你点。"
 
     /** v5.9.1：评论入口没找到/评论失败不结束会话，留在当前条等下令。 */
     fun commentFailureStayMessage(index: Int, max: Int, reason: String): String =
         "第$index/共${max}条评论没完成：$reason" +
-            "检查没结束，还停在这条。回总控说「评论」重试，或说下一条 / 停止。"
+            "检查没结束，还停在这条。点悬浮窗「评论这条」重试，或点小「停止」结束。"
 
     /**
      * 防串台：从总控切回目标应用后，确认还是刚才那条视频。

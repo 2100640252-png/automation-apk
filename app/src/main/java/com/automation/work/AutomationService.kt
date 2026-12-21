@@ -79,6 +79,8 @@ class AutomationService : AccessibilityService() {
     private var realtimeBody: TextView? = null
     private var realtimeScroll: ScrollView? = null
     private var realtimeToggle: Button? = null
+    private var realtimeConfirmButton: Button? = null
+    private var realtimeFeedbackButton: Button? = null
     private val realtimeEvents = RealtimeEventBuffer(maxEvents = 8)
     private var realtimeExpanded = false
     private var realtimeMinimized = false
@@ -154,7 +156,7 @@ class AutomationService : AccessibilityService() {
         }
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val title = TextView(this).apply {
-            text = "实时状态（控制回总控说，拖动移动）"
+            text = "实时状态（拖动移动）"
             setTextColor(Color.rgb(153, 246, 228))
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, dp(30), 1f)
@@ -180,9 +182,25 @@ class AutomationService : AccessibilityService() {
         realtimeToggle = toggle
         header.addView(title)
         header.addView(toggle)
-        // v5.8.9 悬浮窗只报状态：控制回总控说短命令，这里只留反馈+停止。
+        // v5.9.4 检查等待时：一个大按钮「评论这条」+ 小「停止」，确认不离开
+        // 目标应用（回总控会让搜索页被回收）。非检查时保留反馈+停止。
         val feedbackRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        feedbackRow.addView(smallButton("反馈给Muse") { sendFeedbackToMuse("悬浮窗按钮") })
+        val confirmButton = Button(this).apply {
+            text = "评论这条"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            background = roundedBg(Color.rgb(13, 148, 136), 10)
+            layoutParams = LinearLayout.LayoutParams(0, dp(56), 3f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+            visibility = View.GONE
+            setOnClickListener { commentThisReviewItem() }
+        }
+        realtimeConfirmButton = confirmButton
+        feedbackRow.addView(confirmButton)
+        val feedbackButton = smallButton("反馈给Muse") { sendFeedbackToMuse("悬浮窗按钮") }
+        realtimeFeedbackButton = feedbackButton
+        feedbackRow.addView(feedbackButton)
         feedbackRow.addView(smallButton("停止") { stopExecution() })
         val body = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -237,6 +255,15 @@ class AutomationService : AccessibilityService() {
             if (realtimeExpanded) dp(460) else WindowManager.LayoutParams.WRAP_CONTENT
         )
         body.text = realtimeEvents.render(expanded = realtimeExpanded, compactLimit = 4)
+        val awaitingConfirm = sequentialActive && sequentialAwaitingUser
+        realtimeConfirmButton?.visibility = if (awaitingConfirm) View.VISIBLE else View.GONE
+        realtimeFeedbackButton?.visibility = if (awaitingConfirm) View.GONE else View.VISIBLE
+        if (awaitingConfirm) {
+            val content = sequentialContents.getOrNull(sequentialIndex - 1)
+                ?: sequentialContents.lastOrNull().orEmpty()
+            realtimeConfirmButton?.text =
+                if (content.isBlank()) "评论这条" else "评论这条「${content.take(16)}」"
+        }
         realtimeToggle?.text = when {
             realtimeMinimized -> "恢复"
             realtimeExpanded -> "最小化"
@@ -336,6 +363,11 @@ class AutomationService : AccessibilityService() {
     private var sequentialOnlyVideo = false
     private var sequentialOnlyImageText = false
     private var sequentialCardType = ""
+    private var sequentialSeenTitles = mutableListOf<String>()
+    private var sequentialSeenKeys = mutableSetOf<String>()
+    private var sequentialCommentedKeys = mutableSetOf<String>()
+    private var sequentialCurrentKey = ""
+    private var sequentialResumeSnapshot: ReviewSessionSnapshot? = null
     private var planWatchdogRunnable: Runnable? = null
     private var planStepStartedAtMs = 0L
 
@@ -435,6 +467,7 @@ class AutomationService : AccessibilityService() {
         startScheduleMonitor()
         showChip()
         emitRealtime("实时状态：自动化屏幕控制已连接；${LearnedCommentStore.summary(this, currentPlatform)}")
+        resumeReviewSessionIfAny()
         notifyState()
     }
 
@@ -862,6 +895,7 @@ class AutomationService : AccessibilityService() {
 
     fun stopExecution() {
         executionCancelled = true
+        ReviewSessionStore.clear(this)
         sequentialActive = false
         sequentialAwaitingUser = false
         planActive = false
@@ -1538,16 +1572,23 @@ class AutomationService : AccessibilityService() {
             PlanAction.SEQUENTIAL_COMMENT, PlanAction.SEQUENTIAL_REVIEW -> {
                 sequentialActive = true
                 sequentialAwaitingUser = false
-                sequentialIndex = 1
                 sequentialMax = step.sequentialMax.coerceIn(1, 20)
+                val resume = sequentialResumeSnapshot
+                sequentialIndex = resume?.resumeResultIndex() ?: 1
+                sequentialSeenTitles = resume?.seenTitles?.toMutableList() ?: mutableListOf()
+                sequentialSeenKeys = sequentialSeenTitles
+                    .map { VideoDedupe.keyFromCard(it) }.toMutableSet()
+                sequentialCommentedKeys = resume?.commentedKeys?.toMutableSet() ?: mutableSetOf()
+                sequentialSeenKeys.addAll(sequentialCommentedKeys)
+                sequentialResumeSnapshot = null
                 sequentialContents = step.contents.ifEmpty {
                     listOfNotNull(step.content.takeIf { it.isNotBlank() })
                 }
                 sequentialContent = sequentialContents.firstOrNull().orEmpty()
                 sequentialTopic = step.topicKeyword.ifBlank { planLastQuery }
                 sequentialPlatform = step.platformLabel.ifBlank { assistantPlatformLabel }
-                sequentialCommented = 0
-                sequentialSkipped = 0
+                sequentialCommented = resume?.commented ?: 0
+                sequentialSkipped = resume?.skipped ?: 0
                 sequentialLiked = 0
                 sequentialFavorited = 0
                 sequentialAnalyzed = 0
@@ -1563,7 +1604,7 @@ class AutomationService : AccessibilityService() {
                 }
                 emitRealtime(
                     "依次打开检查开始：共看 $sequentialMax 条，逐个打开核对含" +
-                        "「$sequentialTopic」话题，每条回总控说 点赞/收藏/评论/分析/下一条",
+                        "「$sequentialTopic」话题，每条点悬浮窗大按钮「评论这条」确认，不用回总控",
                     alsoLog = true
                 )
                 if (sequentialSortLabel.isNotBlank()) {
@@ -2790,6 +2831,13 @@ class AutomationService : AccessibilityService() {
                         sequentialAwaitingUser = true
                         executing = false
                         assistantActive = false
+                        if (label.isNotBlank() && label !in sequentialSeenTitles) {
+                            sequentialSeenTitles.add(label)
+                        }
+                        sequentialCurrentKey = VideoDedupe.keyFromCard(label)
+                        sequentialSeenKeys.add(sequentialCurrentKey)
+                        persistReviewSession()
+                        mainHandler.post { refreshRealtimeStatus() }
                         val nextContent = sequentialContents
                             .getOrNull(sequentialIndex - 1)
                             ?: sequentialContents.lastOrNull()
@@ -2956,7 +3004,31 @@ class AutomationService : AccessibilityService() {
             sequentialOnlyImageText -> ResultCardType.IMAGE_TEXT
             else -> null
         }
-        val pick = SearchResultPicker.pick(scan.nodes, assistantQuery, size.first, size.second, resultIndex, onlyType)
+        val excludeKeys = if (sequentialActive) {
+            sequentialSeenKeys + sequentialCommentedKeys
+        } else emptySet()
+        val pick = SearchResultPicker.pick(
+            scan.nodes, assistantQuery, size.first, size.second,
+            if (sequentialActive) 1 else resultIndex, onlyType, excludeKeys
+        )
+        if (pick is SearchResultPicker.Pick.DuplicatesOnly && sequentialActive) {
+            emitRealtime(
+                "这一屏 ${pick.count} 条都已看过/已评论过，跳过不重复评论，下滑找新视频",
+                alsoLog = true
+            )
+            if (sequentialScrollAttempts < 5) {
+                sequentialScrollAttempts++
+                swipeResultsPage {
+                    mainHandler.postDelayed(
+                        { if (!executionCancelled) openSequentialResult() }, 1000L
+                    )
+                }
+            } else {
+                emitRealtime("下滑后还是重复视频，没有新视频了，检查结束", alsoLog = true)
+                finishSequential()
+            }
+            return
+        }
         if (pick is SearchResultPicker.Pick.SuggestionOnly) {
             if (suggestionHops >= 2) {
                 platformSearchFail(
@@ -3339,6 +3411,39 @@ class AutomationService : AccessibilityService() {
         )
     }
 
+    /** v5.9.4 会话存盘：页面丢了/进程被杀后靠它重搜恢复。 */
+    private fun persistReviewSession() {
+        if (!sequentialActive || sequentialPlatform.isBlank() || sequentialTopic.isBlank()) return
+        ReviewSessionStore.save(this, ReviewSessionSnapshot(
+            platform = sequentialPlatform, keyword = sequentialTopic,
+            contents = sequentialContents, cap = sequentialMax,
+            index = sequentialIndex.coerceIn(1, sequentialMax.coerceAtLeast(1)),
+            seenTitles = sequentialSeenTitles.toList(),
+            commented = sequentialCommented, skipped = sequentialSkipped,
+            commentedKeys = sequentialCommentedKeys.toList()
+        ))
+    }
+
+    /** 服务重连时若有未完成检查，自动重搜恢复到当前条，跳过已看的。 */
+    private fun resumeReviewSessionIfAny() {
+        if (sequentialActive || executing) return
+        val snapshot = ReviewSessionStore.load(this) ?: return
+        sequentialResumeSnapshot = snapshot
+        emitRealtime(snapshot.resumeMessage(), alsoLog = true)
+        val pkg = PlatformRegistry.packageFor(snapshot.platform)
+        mainHandler.postDelayed({
+            if (sequentialActive || executing) return@postDelayed
+            executeCommandPlan(listOf(
+                PlanStep(PlanAction.OPEN_PLATFORM, platformLabel = snapshot.platform, packageName = pkg),
+                PlanStep(PlanAction.SEARCH, platformLabel = snapshot.platform, packageName = pkg, query = snapshot.keyword),
+                PlanStep(PlanAction.SUBMIT_SEARCH, platformLabel = snapshot.platform, packageName = pkg),
+                PlanStep(PlanAction.SEQUENTIAL_REVIEW, platformLabel = snapshot.platform,
+                    packageName = pkg, sequentialMax = snapshot.cap,
+                    topicKeyword = snapshot.keyword, contents = snapshot.contents)
+            ))
+        }, 1200L)
+    }
+
     /** v5.8.9 总控当前检查状态（总控卡片显示用）。 */
     fun reviewSessionStatus(): ReviewSessionStatus = ReviewSessionStatus(
         active = sequentialActive,
@@ -3676,6 +3781,7 @@ class AutomationService : AccessibilityService() {
         }
         sequentialAwaitingUser = false
         sequentialSkipped++
+        persistReviewSession()
         executionCancelled = false
         if (!sequentialReturnToResults) {
             emitRealtime("这条已跳过，检查结束", alsoLog = true)
@@ -3700,6 +3806,7 @@ class AutomationService : AccessibilityService() {
     }
 
     private fun finishSequential() {
+        ReviewSessionStore.clear(this)
         val checked = maxOf(sequentialIndex - 1, sequentialCommented + sequentialSkipped).coerceIn(0, sequentialMax)
         sequentialActive = false
         executing = false
@@ -5519,15 +5626,26 @@ class AutomationService : AccessibilityService() {
             onQueueItemVerified()
             if (sequentialActive) {
                 sequentialCommented++
+                if (sequentialCurrentKey.isNotBlank()) {
+                    sequentialCommentedKeys.add(sequentialCurrentKey)
+                }
                 if (sequentialReturnToResults) {
-                    // v5.9.1：评论验证后停在当前条，提示说下一条，不自动走。
-                    sequentialAwaitingUser = true
-                    executing = false
-                    val msg = "第$sequentialIndex/共${sequentialMax}条评论已验证发送。" +
-                        "回总控说下一条继续，或说停止结束检查。"
-                    AssistantResultStore.setResult(this, msg)
-                    emitRealtime(msg, alsoLog = true)
-                    sequentialPlanStep?.let { startPlanWatchdog(it) }
+                    // v5.9.4：评论已确认并验证，自动返回结果页打开下一条
+                    // 等悬浮窗确认；下一条不会自动评论。
+                    persistReviewSession()
+                    if (sequentialIndex >= sequentialMax) {
+                        emitRealtime(
+                            "第$sequentialIndex/共${sequentialMax}条评论已验证发送，检查完成",
+                            alsoLog = true
+                        )
+                        finishSequential()
+                    } else {
+                        val msg = "第$sequentialIndex/共${sequentialMax}条评论已验证发送，" +
+                            "正在打开下一条等你点「评论这条」。"
+                        AssistantResultStore.setResult(this, msg)
+                        emitRealtime(msg, alsoLog = true)
+                        backToResultsThenNextSequential()
+                    }
                 } else {
                     emitRealtime(
                         "依次执行第$sequentialIndex/共${sequentialMax}条结果：已验证发送",
@@ -6227,5 +6345,7 @@ class AutomationService : AccessibilityService() {
         realtimeBody = null
         realtimeScroll = null
         realtimeToggle = null
+        realtimeConfirmButton = null
+        realtimeFeedbackButton = null
     }
 }

@@ -105,6 +105,40 @@ object PageStateDetector {
         }
         val tabbedResults = !keyboardPresent && topTabs >= 3 &&
             (searchBoxKeyword || (topSearchInput && queryVisible))
+        // v5.9.4 真机证据（快手）：结果页顶部关键词是非编辑文本
+        // （text=GPT 15%,4%-78%,8%），右上角「搜索」按钮，分类标签行
+        // 无字（y9%-15% 一排无标签分段），下面是「XX的作品」卡片带
+        // 时长/点赞数。旧规则要求可编辑搜索框+有字标签，误判未知页面。
+        fun centerY(node: EmbeddedNodeSnapshot): Float =
+            if (screenHeight > 0) (node.tapTop + node.tapBottom) / 2f / screenHeight else 1f
+        fun centerX(node: EmbeddedNodeSnapshot): Float =
+            if (screenWidth > 0) (node.tapLeft + node.tapRight) / 2f / screenWidth else 0f
+        val topKeywordBar = query.isNotBlank() && nodes.any { node ->
+            node.isVisibleToUser && !node.isPassword && node.hasBounds &&
+                centerY(node) <= 0.12f && centerX(node) <= 0.70f &&
+                (node.tapRight - node.tapLeft).toFloat() / screenWidth.coerceAtLeast(1) >= 0.25f &&
+                node.text.contains(query, ignoreCase = true)
+        }
+        val topSearchButton = nodes.any { node ->
+            node.isVisibleToUser && node.hasBounds && centerY(node) <= 0.12f &&
+                centerX(node) >= 0.70f &&
+                (node.text.trim() == "搜索" || node.contentDescription.trim() == "搜索" ||
+                    node.text.trim() == "Search" || node.contentDescription.trim() == "Search")
+        }
+        // 无字分类标签行：顶部带内一排无标签可点击分段（快手 y9%-15%）。
+        val structuralTabRow = nodes.count { node ->
+            node.isVisibleToUser && node.hasBounds && node.isClickable &&
+                node.text.isBlank() && node.contentDescription.isBlank() &&
+                centerY(node) in 0.07f..0.18f &&
+                (node.tapRight - node.tapLeft).toFloat() / screenWidth.coerceAtLeast(1) in 0.05f..0.30f &&
+                (node.tapBottom - node.tapTop).toFloat() / screenHeight.coerceAtLeast(1) <= 0.10f
+        } >= 4
+        val workCardSignals = labels.count { label ->
+            label.contains("的作品") ||
+                Regex("""\d+(\.\d+)?万""").containsMatchIn(label)
+        }
+        val kuaishouResults = !keyboardPresent && topKeywordBar && topSearchButton &&
+            (structuralTabRow || workCardSignals >= 1) && workCardSignals >= 1
         // v5.8.6：真结果卡信号——时长/播放/观看/点赞计数。建议行只有
         // 联想词，没有这些信号，不能冒充结果页（真机误报命中10条）。
         val durationRegex = Regex("""\b\d{1,2}:\d{2}(:\d{2})?\b""")
@@ -114,7 +148,7 @@ object PageStateDetector {
                 label.contains("views", ignoreCase = true) ||
                 Regex("""(点赞|喜欢|赞)\s*[0-9]""").containsMatchIn(label)
         }
-        val trueResults = tabbedResults || (!keyboardPresent && cardSignals >= 1 &&
+        val trueResults = tabbedResults || kuaishouResults || (!keyboardPresent && cardSignals >= 1 &&
             (resultTabs >= 3 || (resultTabs >= 1 && topSearchInput) || cardSignals >= 2))
 
         val (state, evidence) = when {
@@ -123,7 +157,9 @@ object PageStateDetector {
                 PageState.COMMENT_PANEL to "评论输入栏/评论区标识可见"
             trueResults ->
                 PageState.SEARCH_RESULTS to
-                    "真结果页：键盘已关闭，顶部分类标签$topTabs 个，搜索框含关键词，结果卡信号$cardSignals 个"
+                    ("真结果页：键盘已关闭，顶部分类标签$topTabs 个" +
+                        (if (structuralTabRow) "（含无字标签行）" else "") +
+                        "，顶部搜索栏含关键词，结果卡信号${cardSignals + workCardSignals} 个")
             // “直播”分类标签不是直播间；直播页要有直播间信号且无搜索标签行。
             topTabs < 3 && (exact("直播中", "进入直播间") ||
                 has("直播间", "观众", "礼物", "主播") && !hasCommentEntry) ->

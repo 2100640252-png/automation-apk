@@ -123,8 +123,8 @@ android {
         applicationId = "com.automation.work"
         minSdk = 26
         targetSdk = 34
-        versionCode = 75
-        versionName = "5.9.3"
+        versionCode = 76
+        versionName = "5.9.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
