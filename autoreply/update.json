@@ -1,11 +1,11 @@
 {
-  "versionCode": 5,
-  "versionName": "1.4.0",
-  "notes": "AI辅助新图标名称、安全模式防封（随机延迟限速风险停机）、砍价智能让价",
-  "apkSize": 738281,
-  "sha256": "5667b80fb6ad29dfb3c2946804d3a8cad655cc2184beba8ea31d37a31ab8e7d7",
+  "versionCode": 6,
+  "versionName": "1.4.1",
+  "notes": "去掉联系方式拦截：微信/QQ/手机号/数字加英文代码正常发送",
+  "apkSize": 737952,
+  "sha256": "8f7f4efd59e9e51c013d58bebdcdd950b72a239c8381a65d906f34d7b09de226",
   "chunks": [
-    "autoreply/update/autoreply-1.4.0.apk.b64.000",
-    "autoreply/update/autoreply-1.4.0.apk.b64.001"
+    "autoreply/update/autoreply-1.4.1.apk.b64.000",
+    "autoreply/update/autoreply-1.4.1.apk.b64.001"
   ]
 }
