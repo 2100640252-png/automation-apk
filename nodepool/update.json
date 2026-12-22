@@ -1,18 +1,18 @@
 {
-  "versionCode": 18,
-  "versionName": "2.6",
-  "notes": "修真机：cache_file禁用防引擎启动超时；YouTube三目标任一通算通并细分原因；连通全测实际速度，WARP通了进列表可点连接，连接优先级住宅>2.0>WARP>最快备选>机房备选，慢节点保留标注不全灭；连接稳定性：候选落盘服务被杀自动恢复重连、引擎意外停止自动重连换备选、健康检查多目标、MTU1280、主界面保活引导、崩溃日志进反馈。",
-  "apkSize": 26420737,
-  "sha256": "1f86124775b3486aa81bb9c3d778c5b0470c14ae7bd51d7e549d94acbaffe47c",
+  "versionCode": 19,
+  "versionName": "2.7",
+  "notes": "界面优化：深色高级感加速器风格，主界面状态大字+中间大圆形一键按钮（刷新测速/取消/断开状态切换）、测速进度条（已测/找到/预计剩余）、节点卡片化（国旗/国家/协议/纯净标签，速度颜色分级）、住宅/WARP/最快备选/机房备选分区标题清楚、国家排除横排标签、检查更新/后台保活/反馈入口明显不拥挤；含查版旧缓存修复（多等2秒取版本号最高，旧镜像抢先不误报没新版）。功能逻辑不变。",
+  "apkSize": 26427225,
+  "sha256": "866c601297eb40938e3056f248b6d00aebfa0590ab0babf5245cc03041d4712a",
   "chunks": [
-    "nodepool/update/nodepool-2.6.apk.b64.000",
-    "nodepool/update/nodepool-2.6.apk.b64.001",
-    "nodepool/update/nodepool-2.6.apk.b64.002",
-    "nodepool/update/nodepool-2.6.apk.b64.003",
-    "nodepool/update/nodepool-2.6.apk.b64.004",
-    "nodepool/update/nodepool-2.6.apk.b64.005",
-    "nodepool/update/nodepool-2.6.apk.b64.006",
-    "nodepool/update/nodepool-2.6.apk.b64.007",
-    "nodepool/update/nodepool-2.6.apk.b64.008"
+    "nodepool/update/nodepool-2.7.apk.b64.000",
+    "nodepool/update/nodepool-2.7.apk.b64.001",
+    "nodepool/update/nodepool-2.7.apk.b64.002",
+    "nodepool/update/nodepool-2.7.apk.b64.003",
+    "nodepool/update/nodepool-2.7.apk.b64.004",
+    "nodepool/update/nodepool-2.7.apk.b64.005",
+    "nodepool/update/nodepool-2.7.apk.b64.006",
+    "nodepool/update/nodepool-2.7.apk.b64.007",
+    "nodepool/update/nodepool-2.7.apk.b64.008"
   ]
 }
