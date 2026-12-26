@@ -1,11 +1,11 @@
 {
-  "versionCode": 6,
-  "versionName": "1.4.1",
-  "notes": "去掉联系方式拦截：微信/QQ/手机号/数字加英文代码正常发送",
-  "apkSize": 737952,
-  "sha256": "8f7f4efd59e9e51c013d58bebdcdd950b72a239c8381a65d906f34d7b09de226",
+  "versionCode": 7,
+  "versionName": "1.5.0",
+  "notes": "数字设置全加中文备注；新增微信/QQ；同意思问题统一回复（如干嘛的/这是什么/有什么用）",
+  "apkSize": 742237,
+  "sha256": "630d8f157cc7ddee0f939bd5c71868332c179ea2f909fdeb4892d96a797fbbfe",
   "chunks": [
-    "autoreply/update/autoreply-1.4.1.apk.b64.000",
-    "autoreply/update/autoreply-1.4.1.apk.b64.001"
+    "autoreply/update/autoreply-1.5.0.apk.b64.000",
+    "autoreply/update/autoreply-1.5.0.apk.b64.001"
   ]
 }
