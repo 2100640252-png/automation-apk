@@ -1,11 +1,11 @@
 {
-  "versionCode": 8,
-  "versionName": "1.5.1",
-  "notes": "分清信息来源：默认只回客户私信，群消息/平台官方/系统通知/广告垃圾只记录不回；同义问法补全，一句话问两件事都答",
-  "apkSize": 753290,
-  "sha256": "9c52ca5c26f4b10cc5880931b0b6341fc2db7352d88ea813cd609d2a04b26977",
+  "versionCode": 9,
+  "versionName": "1.5.2",
+  "notes": "夜间不回复默认关且升级强制关、时间可改；界面分页；可自选本地软件；群/客户分类修复",
+  "apkSize": 758997,
+  "sha256": "b0fc9ffa7ee0781202ac954e67f2cf1a26f6a9ce1dfc581702beb07894420029",
   "chunks": [
-    "autoreply/update/autoreply-1.5.1.apk.b64.000",
-    "autoreply/update/autoreply-1.5.1.apk.b64.001"
+    "autoreply/update/autoreply-1.5.2.apk.b64.000",
+    "autoreply/update/autoreply-1.5.2.apk.b64.001"
   ]
 }
