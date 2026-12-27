@@ -1,11 +1,11 @@
 {
-  "versionCode": 7,
-  "versionName": "1.5.0",
-  "notes": "数字设置全加中文备注；新增微信/QQ；同意思问题统一回复（如干嘛的/这是什么/有什么用）",
-  "apkSize": 742237,
-  "sha256": "630d8f157cc7ddee0f939bd5c71868332c179ea2f909fdeb4892d96a797fbbfe",
+  "versionCode": 8,
+  "versionName": "1.5.1",
+  "notes": "分清信息来源：默认只回客户私信，群消息/平台官方/系统通知/广告垃圾只记录不回；同义问法补全，一句话问两件事都答",
+  "apkSize": 753290,
+  "sha256": "9c52ca5c26f4b10cc5880931b0b6341fc2db7352d88ea813cd609d2a04b26977",
   "chunks": [
-    "autoreply/update/autoreply-1.5.0.apk.b64.000",
-    "autoreply/update/autoreply-1.5.0.apk.b64.001"
+    "autoreply/update/autoreply-1.5.1.apk.b64.000",
+    "autoreply/update/autoreply-1.5.1.apk.b64.001"
   ]
 }
